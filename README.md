@@ -1,18 +1,95 @@
-# Ring Root Propagation Dashboard
+# Polkadot People
 
-A **read-only** dashboard for inspecting and debugging how member **ring roots** propagate
-from the **People** chain (members pallet + members-notifier) to the **Asset Hub** chain
-(members-subscriber). Built to investigate
-[paritytech/individuality#1060](https://github.com/paritytech/individuality/issues/1060)
-("intermittent ring root propagation lag from People to AH").
+A **read-only**, data-dense dashboard for advanced users that tracks the state of the
+Polkadot **People** chain and **Asset Hub** — the two chains the Polkadot app depends on for
+personhood. It shows how many people have joined, whether their membership rings have
+reached Asset Hub, and what the Coinage pallet (anonymous cash) is doing. Polkadot mainnet is
+the default network.
 
-It never signs or submits transactions — it only reads storage and events over RPC. It has
-three pages: **Live**, **History** and **Setup**.
+It never signs or submits transactions — it only reads storage and events over RPC. Every
+figure names the storage item or event it comes from (hover for a plain-language
+explanation). Pages: **Overview** (default), **Trends**, **Coinage**, **Ring propagation**
+and **Propagation history** (plus a summit-only **Stats** page). The URL hash keeps the
+original page ids (`#live`, `#history`), so old links still work; a link to the retired
+`#setup` page opens the Overview.
 
-## Live page
+## Overview page
+
+Live — re-read on every finalized block.
+
+- **Headline: people who have joined** — `Resources.Consumers` (every registered person, by
+  credibility: lite or full), with the lite / full split.
+- **Identity** — lite people (`PeopleLite.LitePeople`, by attestation method), full people
+  (`People.People`), usernames, lite / full people already inside a ring
+  (`Members.ActiveMembers`, ring count, ring being filled), people waiting to be onboarded
+  (queue + cohort gating), personal ids issued (`People.NextPersonalId`), and a compact
+  table of the two people collections.
+- **People → Asset Hub propagation** — rings in sync on Asset Hub, largest revision lag,
+  notifier batches sealed on People but not yet applied on Asset Hub, when the newest ring
+  update reached Asset Hub, notifier state, missing ring indices, and the subscription.
+  The applied batch comes from `MembersSubscriber.ProcessingState` when it decodes, otherwise
+  from the highest `source_sequence` among the ring records on Asset Hub (the committed
+  `ahDot` descriptors no longer decode `ProcessingState` on mainnet).
+- **Recent activity** — registrations in the Propagation-history window and their median
+  time to reach Asset Hub (appears once that scan has run).
+- **Coinage** — coins held, coins waiting in recyclers (with value), free unload tokens used
+  in the current period.
+- **Chains** — finalized height, block age (time since the finalized block's on-chain
+  timestamp) and runtime version, per chain.
+
+Map-iterating counts (people, consumers) are re-read at most every 30 s; everything else per
+block. A read that fails on a runtime turns into a listed warning and a dash, not a blank page.
+
+## Trends page (snapshot history)
+
+Charts of the recent past — people joined and per day, rings and rebuilds, onboarding
+queue, People → Asset Hub lag, notifier batches, Coinage supply and value, PGAS claims —
+drawn from hourly snapshots that a scheduled GitHub Action
+([`snapshot.yml`](.github/workflows/snapshot.yml)) stores on the repo's `data` branch.
+The Overview hero's sparkline and 24h / 7-day deltas come from the same rows.
+
+- **Rolling window:** only the last **30 days** are kept (repository variable
+  `SNAPSHOT_RETENTION_DAYS` to change it). The range buttons follow it: 24h · 7d · All.
+- **Small and bounded:** one compact row per hour (~460 bytes), about 330 KB in total
+  (≈ 18 KB gzipped); the `data` branch is a single commit replaced on every run, and a
+  run fails rather than push a store over `SNAPSHOT_MAX_BYTES` (default 5 MiB).
+- **Size at a glance:** each run's job summary, the `data` branch README, `index.json`,
+  and the "stored: N rows · X KB" line on the Trends page.
+
+Architecture, storage layout, row schema, setup and local commands: [BACKEND.md](BACKEND.md).
+In `pnpm dev`, the page reads a local seed from `data-seed/snapshots/` (gitignored).
+
+## Coinage page
+
+Starts with a short explainer of the pallet's vocabulary (instance, coin, denomination, age,
+recycler, alias, free / paid unload tokens), then shows, live:
+
+- **Instances** (`Coinage.Instances`) — the wrapped asset (on Polkadot: dotUSD, Asset Hub
+  asset 7873), the value of a denomination-0 coin, mode, load deposit, the asset's supply on
+  People and on Asset Hub, the People chain's sovereign-account reserve on Asset Hub, and
+  value destroyed (`TotalValueOfDestroyedCoins`).
+- **Denominations and their recyclers** — per denomination: coin value, coins held
+  (`CoinsByOwner`) and their value, coins loaded into / unloaded from the recycler
+  (`Members.RingKeysStatus`, `Coinage.RecyclersUnloadedCount`) and the value still waiting,
+  recycler ring count / revision, and cleanup state (archives, dusting, removed rings).
+- **Coins by age**, the pallet **parameters** (constants), **unload tokens** (free tokens used
+  per period from `ConsumedFreeUnloadTokens`; paid-token periods and their collections), and
+  pot contributions for sponsored instances when there are any.
+- **Recent Coinage events** — opening the page scans every People block of the last 6 hours
+  (newest first, rendered as it goes; `+1h` / `+6h older` extend it; it then follows new
+  blocks). Events are decoded with the chain's own metadata, so a block carrying an event
+  from a pallet newer than the generated descriptors does not hide its Coinage events.
+  Blocks that still cannot be read are listed rather than skipped silently.
+
+If a network has no Coinage instance the page says so instead of showing empty tables.
+
+## Ring propagation page
 
 Always live — subscribes to each chain's finalized-block stream and re-reads storage on
-every new finalized block; there is no manual refresh.
+every new finalized block; there is no manual refresh. (This was the original "Live" page;
+the project started as a tool to debug
+[paritytech/individuality#1060](https://github.com/paritytech/individuality/issues/1060),
+"intermittent ring root propagation lag from People to AH".)
 
 - **People** — registered members (sum of `ActiveMembers`), per-collection ring indices,
   **cohort/onboarding state** (cohort size, members awaiting onboarding, and a banner when
@@ -25,7 +102,7 @@ every new finalized block; there is no manual refresh.
 - **In transit** — People's current ring revisions vs Asset Hub's highest applied
   revision, per ring (restricted to collections AH actually subscribes to).
 
-## History page
+## Propagation history page
 
 On connect, startup depends on the cache:
 - **Nothing cached** → scan the **last 1 hour**.
@@ -105,7 +182,7 @@ state on replay, so cached facts stay correct even if subscriptions or membershi
 - **Coverage** — `+1d`/`+1w` scan the same ranges as before; they just skip the network read
   for any already-cached block. Aborting a scan leaves its range *uncached* (re-scanned next
   time), never partially marked.
-- **Stats + Clear** — the History toolbar shows the cached block count and an approximate
+- **Stats + Clear** — the Propagation-history toolbar shows the cached block count and an approximate
   (origin-wide) size, with a **Clear cache** button that deletes the whole database.
 - **Export / Import** — **Export** downloads the whole cache (all networks) as a JSON file
   to share; **Import** merges a file back in. Merging is always safe because only finalized
@@ -115,34 +192,6 @@ state on replay, so cached facts stay correct even if subscriptions or membershi
 - **Invalidation** — the store is versioned by a `SCHEMA_VERSION`; bumping it (e.g. when we
   start extracting new data) drops and recreates the database automatically — no migrations.
   Any read/write error degrades to a cache miss and never breaks scanning.
-
-## Setup page
-
-Verifies the on-chain state written by individuality's
-[`scripts/initial-setup`](https://github.com/paritytech/individuality/tree/master/scripts/initial-setup)
-against the connected network — e.g. point it at the summit endpoints and see at a glance
-which setup steps have run and with what values. One snapshot is taken on connect (manual
-**Refresh** to re-read).
-
-- **Checklist** — one row per setup script (02 sudo proxy, 03 XTRNL asset/pool/rate/coinage,
-  04 USDT+USDC, 05 faucet funding, 06 PGAS + alias fee, 07 ZK chunks, 08 people collection,
-  09 onboarding sizes, 10 ring-root subscription, 11 design families, 12 attestation
-  invites/allowances/proxies, 13 DotNS dispatcher) with status — **ok** (present, matches
-  the scripted values), **partial** (present but differs), **missing**, or **n/a** (needs
-  the relay chain or per-network account addresses) — and the actual values found on chain.
-- **People / Asset Hub detail panels** — the full values behind each check: foreign assets
-  with metadata + supply, AssetRate conversion rates, ZK chunk pages, onboarding sizes,
-  notifier subscribers, the 38 PoI design families, invites, attestation allowances,
-  proxies; on AH: the four setup assets, AssetConversion pools, alias fee, DotNS dispatcher
-  + allowances.
-- **Games & airdrops** — the current game (phase + deadlines + participants), stored phase
-  durations + play deposit, scheduled games (`Game.GameSchedules`, with attached airdrop
-  prizes), every airdrop event (`Airdrop.Events`) with lifecycle status, timings and prize,
-  supported airdrop assets + funding, and the OCW action schedule.
-
-Expected values (asset ids, supplies, invite counts, …) are taken from
-`scripts/initial-setup/config-base.env` and surfaced as tooltips/comparisons; anything that
-differs is shown with the live value rather than hidden.
 
 ## Networks
 
@@ -176,9 +225,7 @@ chain's own metadata picks the set (probing `Game` on People, `Psm` on Asset Hub
 also works for hand-entered endpoints.
 
 **Missing pallets degrade, they don't break.** Optional pallets are detected once per
-connection. A header chip names what this runtime lacks, the Setup checklist marks those
-rows `n/a` rather than "missing", and the Games & airdrops panel says which pallet it
-needs instead of rendering empty tables. Every live read is individually wrapped, so a
+connection, and a header chip names what this runtime lacks. Every live read is individually wrapped, so a
 storage entry that changed shape greys out one cell rather than blanking the panel.
 
 ### Ring root generations
@@ -210,11 +257,15 @@ pnpm papi:regen
 
 Built with [polkadot-api (PAPI)](https://papi.how) and Vite. Type-safe end to end.
 
+The interface typeface is [Archivo](https://github.com/Omnibus-Type/Archivo) (variable width
+and weight, Latin subset, ~90 KB), self-hosted from `src/fonts/` under the SIL Open Font
+License 1.1 (`src/fonts/OFL.txt`), so the static build makes no third-party requests.
+
 ## Deploy
 
 Every push to `main` is built and published to GitHub Pages by
-[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml). The live site is at
-<https://kianenigma.github.io/ring-root-dash/>.
+[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml). The live site is currently
+at <https://kianenigma.github.io/ring-root-dash/> (the URL follows the repository name).
 
 One-time setup: in the repo's **Settings → Pages**, set **Source** to **GitHub Actions**.
 The build is fully offline — `pnpm install` regenerates the PAPI descriptors from the

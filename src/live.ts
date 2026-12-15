@@ -267,7 +267,10 @@ export async function fetchAhLive(conn: ChainConn<AhApi, AhFeatures>): Promise<A
     warnings: r.warnings,
     processing: {
       lastProcessedSequence: processing?.last_processed_sequence ?? 0n,
-      lastBatchReceivedTimeS: processing?.last_batch_received_time ?? 0n,
+      // Removed from the mainnet runtime (still present on paseo-next); 0 = not available.
+      lastBatchReceivedTimeS:
+        (processing as { last_batch_received_time?: bigint } | undefined)
+          ?.last_batch_received_time ?? 0n,
       lastReplayRequestTimeS: processing?.last_replay_request_time ?? 0n,
     },
     collections,

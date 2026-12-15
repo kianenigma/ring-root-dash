@@ -1,3 +1,6 @@
 node_modules
 dist
 *.tsbuildinfo
+
+# Locally generated snapshot backfill (see BACKEND.md); its home is the `data` branch.
+data-seed/

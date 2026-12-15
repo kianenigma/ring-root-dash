@@ -35,8 +35,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # Where the site reads metric snapshots from (see BACKEND.md). The repo slug
+      # is injected so a rename needs no code change; the optional repository
+      # variable SNAPSHOTS_BASE_URL overrides it (e.g. to point at a bucket).
       - name: Build
         run: pnpm build
+        env:
+          VITE_GITHUB_REPOSITORY: ${{ github.repository }}
+          VITE_SNAPSHOTS_BASE_URL: ${{ vars.SNAPSHOTS_BASE_URL }}
 
       - uses: actions/configure-pages@v5
 

@@ -1,0 +1,126 @@
+name: PR Preview
+
+# Deploys a temporary preview of the site to Netlify for every pull request.
+# Production stays on GitHub Pages (deploy.yml).
+#
+# Preview URL: https://pr-<number>--<netlify-site-name>.netlify.app
+#
+# Required repo secrets:
+#   NETLIFY_AUTH_TOKEN  personal access token from Netlify user settings
+#   NETLIFY_SITE_ID     "Project ID" of the (Git-disconnected) Netlify site
+#
+# Only PRs from branches in this repo get previews: GitHub does not expose
+# secrets to fork PRs, and we deliberately avoid `pull_request_target`.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, closed]
+
+env:
+  NETLIFY_CLI_VERSION: 27.18.0
+
+concurrency:
+  group: pr-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  deploy:
+    if: >-
+      github.event.action != 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: preview
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # vite.config.ts uses base "./", so the same build works at the Netlify root.
+      # Same snapshot-data location as production (see BACKEND.md), so the
+      # preview's trend charts show real history.
+      - name: Build
+        run: pnpm build
+        env:
+          VITE_GITHUB_REPOSITORY: ${{ github.repository }}
+          VITE_SNAPSHOTS_BASE_URL: ${{ vars.SNAPSHOTS_BASE_URL }}
+
+      - name: Deploy to Netlify
+        id: deploy
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          ALIAS: pr-${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -z "$NETLIFY_AUTH_TOKEN" ] || [ -z "$NETLIFY_SITE_ID" ]; then
+            echo "::error::NETLIFY_AUTH_TOKEN and NETLIFY_SITE_ID repo secrets must be set to deploy previews."
+            exit 1
+          fi
+          npx --yes "netlify-cli@${NETLIFY_CLI_VERSION}" deploy \
+            --dir dist \
+            --no-build \
+            --alias "$ALIAS" \
+            --message "PR #${{ github.event.pull_request.number }} @ ${SHA::7}" \
+            --json > deploy.json
+          # The alias URL always serves the latest deploy for this PR.
+          url="https://${ALIAS}--$(jq -r '.site_name' deploy.json).netlify.app"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Preview: $url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment preview link
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: pr-preview
+          message: |
+            🔍 **Preview:** ${{ steps.deploy.outputs.url }}
+
+            Built from ${{ github.event.pull_request.head.sha }}. Updates on every push to this PR.
+
+  teardown:
+    if: >-
+      github.event.action == 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete preview deploys
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          ALIAS: pr-${{ github.event.pull_request.number }}
+        run: |
+          if [ -z "$NETLIFY_AUTH_TOKEN" ] || [ -z "$NETLIFY_SITE_ID" ]; then
+            echo "::warning::Netlify secrets not set; nothing to tear down."
+            exit 0
+          fi
+          api="https://api.netlify.com/api/v1"
+          auth="Authorization: Bearer $NETLIFY_AUTH_TOKEN"
+          ids=$(curl -fsS -H "$auth" "$api/sites/$NETLIFY_SITE_ID/deploys?per_page=100" \
+            | jq -r --arg a "$ALIAS" '.[]
+                | select(.branch == $a)
+                | .id')
+          for id in $ids; do
+            echo "Deleting deploy $id"
+            curl -fsS -X DELETE -H "$auth" "$api/deploys/$id" || echo "::warning::Could not delete deploy $id"
+          done
+
+      - name: Update comment
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: pr-preview
+          message: |
+            🧹 Preview removed (PR closed).

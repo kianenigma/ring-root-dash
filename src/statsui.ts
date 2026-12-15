@@ -16,7 +16,7 @@ function chartTools(key: string): string {
 
 function chainChip(chain: MetricResult["chain"]): string {
   const label = chain === "people" ? "People" : "Asset Hub";
-  return `<span class="chip na metric-chain">${label}</span>`;
+  return `<span class="metric-chain ${chain === "people" ? "chain-people" : "chain-ah"}">${label}</span>`;
 }
 
 function metricCard(m: MetricResult): string {

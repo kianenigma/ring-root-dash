@@ -1,11 +1,11 @@
-// Endpoint presets and persistence.
+// Polkadot People — endpoint presets and persistence.
 //
-// A "network" is a pair of RPC endpoints: the People chain (members pallet +
-// members-notifier) and the Asset Hub chain (members-subscriber). The dashboard
-// reads ring-root state from both and correlates propagation between them.
+// A "network" is a pair of RPC endpoints: the People chain (people, lite people,
+// members pallet + members-notifier, Coinage) and the Asset Hub chain
+// (members-subscriber). The dashboard reads both and correlates them.
 
 export interface Endpoints {
-  /** People chain RPC (members + members-notifier). */
+  /** People chain RPC (people, members, members-notifier, Coinage). */
   people: string;
   /** Asset Hub chain RPC (members-subscriber). */
   assetHub: string;
@@ -73,6 +73,8 @@ export function papiConsoleUrl(endpoint: string, block?: number | string): strin
   return `https://dev.papi.how/explorer${path}#networkId=custom&endpoint=${encodeURIComponent(endpoint)}`;
 }
 
+// localStorage keys keep the project's original "ring-root-dashboard" prefix on
+// purpose: renaming them would silently drop every user's saved endpoints/theme.
 const STORAGE_KEY = "ring-root-dashboard.endpoints";
 
 export function loadEndpoints(): Endpoints {

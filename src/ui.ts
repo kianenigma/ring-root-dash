@@ -28,7 +28,7 @@ export function th(label: string, tip: string): string {
   return `<th title="${tip}">${label}</th>`;
 }
 /** A mono cell showing shortened hex, with the full value as a tooltip. */
-export function hexCell(full: string): string {
+function hexCell(full: string): string {
   return `<td class="mono" title="${full}">${shortHex(full)}</td>`;
 }
 /** A collection-identifier cell: friendly label, full hex as tooltip. */
@@ -137,7 +137,7 @@ export function renderPeopleLive(p: PeopleLive, consoleUrl: string): string {
   const collectionRows = p.collections
     .map(
       (c) =>
-        `<tr${identAttr(c.identifier)}>${identCell(c.identifier)}<td>${c.activeMembers}</td><td>${c.currentRingIndex}</td><td>${c.onboardingSize || "—"}</td><td>${c.queued + c.notIncluded}</td><td>${cohortCell(cohortStatus(c))}</td></tr>`,
+        `<tr${identAttr(c.identifier)}>${identCell(c.identifier)}<td>${c.activeMembers.toLocaleString("en-US")}</td><td>${c.currentRingIndex}</td><td>${c.onboardingSize || "—"}</td><td>${c.queued + c.notIncluded}</td><td>${cohortCell(cohortStatus(c))}</td></tr>`,
     )
     .join("");
 
@@ -166,7 +166,7 @@ export function renderPeopleLive(p: PeopleLive, consoleUrl: string): string {
     ${readWarnings(p.warnings)}
     ${cohortBanner(p.collections)}
     <div class="cards">
-      <div class="card" title="${TIPS.registeredMembers}"><div class="k">Registered members</div><div class="v">${p.totalActiveMembers}</div></div>
+      <div class="card" title="${TIPS.registeredMembers}"><div class="k">Registered members</div><div class="v">${p.totalActiveMembers.toLocaleString("en-US")}</div></div>
       <div class="card" title="${TIPS.collections}"><div class="k">Collections</div><div class="v">${p.collections.length}</div></div>
       <div class="card" title="${TIPS.peopleRings}"><div class="k">Rings</div><div class="v">${p.rings.length}</div></div>
     </div>
@@ -247,7 +247,7 @@ export function renderAhLive(a: AhLive, consoleUrl: string): string {
     <h3 title="${TIPS.subscriberProcessing}">Subscriber processing</h3>
     <table class="kv">
       <tr>${th("Last processed sequence", TIPS.lastProcessedSeq)}<td>${pr.lastProcessedSequence}</td></tr>
-      <tr>${th("Last batch received", TIPS.lastBatchReceived)}<td>${fmtTime(pr.lastBatchReceivedTimeS, "s")} (${fmtAgo(pr.lastBatchReceivedTimeS)})</td></tr>
+      <tr>${th("Last batch received", TIPS.lastBatchReceived)}<td>${pr.lastBatchReceivedTimeS > 0n ? `${fmtTime(pr.lastBatchReceivedTimeS, "s")} (${fmtAgo(pr.lastBatchReceivedTimeS)})` : `<span class="muted" title="ProcessingState on this Asset Hub runtime has no last_batch_received_time field.">not available on this runtime</span>`}</td></tr>
       <tr>${th("Last replay request", TIPS.lastReplayRequest)}<td>${pr.lastReplayRequestTimeS > 0n ? `${fmtTime(pr.lastReplayRequestTimeS, "s")} (${fmtAgo(pr.lastReplayRequestTimeS)})` : "—"}</td></tr>
       <tr>${th("Generation", TIPS.generation)}<td>${a.generation ?? "—"}</td></tr>
     </table>
@@ -332,7 +332,7 @@ export function renderHistory(h: HistoryResult, ep: Endpoints): string {
   return `
   <section class="panel full">
     ${timingChartHtml()}
-    <h2>History <small>3-stage pipeline: register → ring built (People) → received (AH)</small></h2>
+    <h2>Scanned window <small>3-stage pipeline: register → ring built (People) → received (AH)</small></h2>
     ${notes}
     ${summary}
     ${renderRegistrationDelays(h.registrations, ep)}

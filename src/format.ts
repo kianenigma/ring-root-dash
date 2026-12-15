@@ -37,14 +37,6 @@ export function fmtAgo(unixSeconds: number | bigint): string {
   return fmtDuration(Date.now() - ms) + " ago";
 }
 
-/** Like fmtAgo but also handles future instants ("in 2h 5m"). */
-export function fmtRel(unixSeconds: number | bigint): string {
-  const ms = Number(unixSeconds) * 1000;
-  if (!ms || ms <= 0) return "—";
-  const delta = Date.now() - ms;
-  return delta >= 0 ? `${fmtDuration(delta)} ago` : `in ${fmtDuration(-delta)}`;
-}
-
 /** Format a fixed-point chain amount with the given decimals, e.g. 21000000000000 / 6 -> "21,000,000". */
 export function fmtUnits(amount: bigint, decimals: number): string {
   const neg = amount < 0n;
