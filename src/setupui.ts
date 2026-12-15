@@ -190,7 +190,7 @@ function renderPeopleSetup(p: PeopleSetup): string {
     <table class="kv">
       <tr>${th("People collection created", TIPS.setupPeopleCollection)}<td>${flag(p.peopleCollectionCreated)}</td></tr>
       <tr>${th("Lite collection created", TIPS.setupPeopleCollection)}<td>${flag(p.liteCollectionCreated)}</td></tr>
-      <tr>${th("Coinage underlying asset", TIPS.setupCoinage)}<td class="mono">${p.coinageUnderlying ? escapeHtml(p.coinageUnderlying.display) : '<span class="bad">not set</span>'}</td></tr>
+      <tr>${th("Coinage underlying asset", TIPS.setupCoinage)}<td class="mono">${p.coinageUnderlying ? escapeHtml(p.coinageUnderlying.display) : '<span class="muted">Coinage.UnderlyingAssetId is not in this runtime</span>'}</td></tr>
     </table>
 
     ${table({
@@ -337,8 +337,23 @@ function renderAhSetup(a: AhSetup): string {
   </section>`;
 }
 
-function renderGamesAirdrops(p: PeopleSetup): string {
+function renderGamesAirdrops(p: PeopleSetup, missing: string[]): string {
   const now = Date.now() / 1000;
+
+  // Game and Airdrop ship only on the paseo-next family. On a runtime without them
+  // there is nothing to show and nothing wrong — say so, rather than rendering a
+  // panel of empty tables that reads like a broken page.
+  const absent = missing.filter((m) => m === "Game" || m === "Airdrop");
+  if (absent.length > 0)
+    return `
+  <section class="panel full">
+    <h2>Games &amp; airdrops <small>People chain · Game + Airdrop pallets</small></h2>
+    <div class="empty-state">
+      <strong>${escapeHtml(absent.join(" and "))} ${absent.length > 1 ? "are" : "is"} not deployed on this runtime.</strong>
+      This panel needs ${absent.length > 1 ? "those pallets" : "that pallet"}, which currently ${absent.length > 1 ? "ship" : "ships"} only on paseo-next.
+      Switch the Network picker to <code>paseo-next</code> to see games and airdrops.
+    </div>
+  </section>`;
 
   const scheduleRows = (p.schedules ?? [])
     .map((s) => {
@@ -348,7 +363,7 @@ function renderGamesAirdrops(p: PeopleSetup): string {
           : '<span class="muted">past</span>';
       return `<tr data-ident="${escapeHtml(`${fmtTime(s.playTimeS, "s")} ${s.prize ? "prize" : ""}`.toLowerCase())}">
         ${whenCell(s.playTimeS)}<td>${s.rounds}</td><td>${s.maxGroupSize}</td>
-        <td>${escapeHtml(prizeText(s.prize, p.foreignAssets))}</td><td>${state}</td>
+        <td>${escapeHtml(prizeText(s.prize, p.foreignAssets))}${s.airdropCount > 1 ? ` <small class="muted">+${s.airdropCount - 1} more</small>` : ""}</td><td>${state}</td>
       </tr>`;
     })
     .join("");
@@ -375,7 +390,7 @@ function renderGamesAirdrops(p: PeopleSetup): string {
         <tr><th>Post-shuffle margin</th><td>${fmtDuration(d.postShuffleMarginS * 1000)}</td></tr>
         <tr><th>Reporting</th><td>${fmtDuration(d.reportingS * 1000)}</td></tr>
         <tr><th>Player process</th><td>${fmtDuration(d.playerProcessS * 1000)}</td></tr>
-        <tr><th>Airdrop claim window</th><td>${fmtDuration(d.airdropClaimWindowS * 1000)}</td></tr>
+        <tr><th>Airdrop claim window</th><td>${d.airdropClaimWindowS === null ? "—" : fmtDuration(d.airdropClaimWindowS * 1000)}</td></tr>
         <tr>${th("Play deposit", TIPS.setupPlayDeposit)}<td>${p.playDeposit !== null ? `${fmtUnits(p.playDeposit, EXPECTED.NATIVE_DECIMALS)} PAS` : "—"}</td></tr>
       </table>`
     : `<div class="muted">No stored phase durations (runtime defaults apply).${p.playDeposit !== null ? ` Play deposit: ${fmtUnits(p.playDeposit, EXPECTED.NATIVE_DECIMALS)} PAS.` : ""}</div>`;
@@ -505,5 +520,5 @@ export function renderSetup(s: SetupState): string {
     ${renderPeopleSetup(s.people)}
     ${renderAhSetup(s.assetHub)}
   </div>
-  ${renderGamesAirdrops(s.people)}`;
+  ${renderGamesAirdrops(s.people, s.missingPallets)}`;
 }

@@ -18,7 +18,8 @@
 import { STATS_START_MS } from "./config";
 import { firstBlockAtLeast, HashCache } from "./chainio";
 import type { Chain } from "./domain";
-import type { AhApi, ChainConn, Connections, PeopleApi } from "./papi";
+import type { AhApi, AhFeatures, ChainConn, Connections, PeopleApi, PeopleFeatures } from "./papi";
+import { extendedPeople } from "./papi";
 import {
   loadSamples,
   loadStatsRange,
@@ -49,7 +50,7 @@ export interface StorageMetric {
   description: string;
   chain: Chain; // on People, but kept general
   /** Read the current value at a block hash (0 if the entity doesn't exist yet). */
-  read: (people: ChainConn<PeopleApi>, at: Hex) => Promise<number>;
+  read: (people: ChainConn<PeopleApi, PeopleFeatures>, at: Hex) => Promise<number>;
   /** Backfill the growth curve by sampling every this-many blocks. A FIXED step
    *  (anchored at the window start) keeps interior sample heights stable as the tip
    *  advances, so already-counted points stay cached and aren't re-read live. */
@@ -128,13 +129,13 @@ function asText(v: { asText?: () => string } | undefined): string {
 type At = Hex | "finalized" | "best";
 
 /** Find the CASH asset entry (id + metadata) on People, or null if it doesn't exist yet. */
-async function findCash(people: ChainConn<PeopleApi>, at: At) {
+async function findCash(people: ChainConn<PeopleApi, PeopleFeatures>, at: At) {
   const metas = await people.api.query.Assets.Metadata.getEntries({ at });
   return metas.find((e) => asText(e.value.symbol) === "CASH") ?? null;
 }
 
 /** Count CASH-asset holders: the `accounts` field of the CASH asset on People. */
-async function readCashHolders(people: ChainConn<PeopleApi>, at: Hex): Promise<number> {
+async function readCashHolders(people: ChainConn<PeopleApi, PeopleFeatures>, at: Hex): Promise<number> {
   const cash = await findCash(people, at);
   if (!cash) return 0;
   const details = await people.api.query.Assets.Asset.getValue(cash.keyArgs[0] as never, { at });
@@ -153,7 +154,7 @@ const GAME_POT = "13UVJyLnb49c3LQ4gkmVNzmnDGJUGknNTRKGmRwNwTE555MG";
  *  winner claims (claim does release→transfer, so free nets ~unchanged and only the
  *  held portion drains) — so total is what actually reflects each claim. */
 function makePotReader(account: string) {
-  return async (people: ChainConn<PeopleApi>, at: Hex): Promise<number> => {
+  return async (people: ChainConn<PeopleApi, PeopleFeatures>, at: Hex): Promise<number> => {
     const cash = await findCash(people, at);
     if (!cash) return 0;
     const id = cash.keyArgs[0] as never;
@@ -241,10 +242,14 @@ export interface AirdropEventRow {
 /** Read the active airdrop events (one per game) with their registered prizes. Live
  *  snapshot from `Airdrop.Events` storage — completed events are removed by the chain.
  *  Only events whose registration starts at/after the summit start are kept. */
-async function fetchAirdropEvents(people: ChainConn<PeopleApi>): Promise<AirdropEventRow[]> {
+async function fetchAirdropEvents(people: ChainConn<PeopleApi, PeopleFeatures>): Promise<AirdropEventRow[]> {
   const cash = await findCash(people, "finalized");
   const dec = cash ? cash.value.decimals : 6;
-  const entries = await people.api.query.Airdrop.Events.getEntries({ at: "finalized" });
+  // Airdrop ships only on the paseo-next family; without it there are no events to
+  // report, and the caller renders an empty section.
+  const ext = extendedPeople(people);
+  if (!ext) return [];
+  const entries = await ext.query.Airdrop.Events.getEntries({ at: "finalized" });
   const rows = entries.map((e): AirdropEventRow => {
     const idHex = e.keyArgs[0].asHex();
     const gameIndex = Number.parseInt(idHex.slice(-8), 16); // last 4 bytes, big-endian
@@ -426,7 +431,7 @@ function matchersFor(chain: Chain): Map<string, string> {
 
 /** Scan/replay the given blocks for one chain, merging event counts into `blocks`. */
 async function scanChainEvents(
-  conn: ChainConn<PeopleApi> | ChainConn<AhApi>,
+  conn: ChainConn<PeopleApi, PeopleFeatures> | ChainConn<AhApi, AhFeatures>,
   chain: Chain,
   genesis: string | null,
   targetFrom: number,
@@ -577,7 +582,7 @@ function pendingSampleCount(
  *  (so the headline number appears immediately), then backfills the historical curve
  *  with bounded concurrency, calling `onPartial` as values land. */
 async function syncStorageMetric(
-  people: ChainConn<PeopleApi>,
+  people: ChainConn<PeopleApi, PeopleFeatures>,
   metric: StorageMetric,
   win: ChainWindow,
   state: StatsState,

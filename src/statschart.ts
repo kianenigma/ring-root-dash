@@ -93,13 +93,14 @@ function lineConfig(
 }
 
 function metricDatasets(metric: MetricResult): ChartDataset<"line", { x: number; y: number }[]>[] {
-  const accent = cssVar("--accent", "#6ea8fe");
+  const accent = cssVar("--accent", "#e6007a");
+  const accentSoft = cssVar("--accent-soft", "rgba(230,0,122,0.10)");
   return [
     {
       label: metric.label,
       data: metric.points,
       borderColor: accent,
-      backgroundColor: "rgba(110,168,254,0.12)",
+      backgroundColor: accentSoft,
       fill: true,
       pointRadius: 0,
       pointHoverRadius: 3,
@@ -110,12 +111,14 @@ function metricDatasets(metric: MetricResult): ChartDataset<"line", { x: number;
 }
 
 function flowDatasets(flow: RecyclerFlow, which: "count" | "value"): ChartDataset<"line", { x: number; y: number }[]>[] {
-  const ok = cssVar("--ok", "#4ade80");
-  const bad = cssVar("--bad", "#f87171");
+  const ok = cssVar("--ok", "#1a7f4b");
+  const okSoft = cssVar("--ok-soft", "rgba(26,127,75,0.10)");
+  const bad = cssVar("--bad", "#c62839");
+  const badSoft = cssVar("--bad-soft", "rgba(198,40,57,0.10)");
   const s = flow[which];
   return [
-    { label: "inflow (loaded)", data: s.inflow, borderColor: ok, backgroundColor: "rgba(74,222,128,0.10)", fill: true, pointRadius: 0, pointHoverRadius: 3, borderWidth: 1.5, tension: 0.15 },
-    { label: "outflow (unloaded)", data: s.outflow, borderColor: bad, backgroundColor: "rgba(248,113,113,0.08)", fill: true, pointRadius: 0, pointHoverRadius: 3, borderWidth: 1.5, tension: 0.15 },
+    { label: "inflow (loaded)", data: s.inflow, borderColor: ok, backgroundColor: okSoft, fill: true, pointRadius: 0, pointHoverRadius: 3, borderWidth: 1.5, tension: 0.15 },
+    { label: "outflow (unloaded)", data: s.outflow, borderColor: bad, backgroundColor: badSoft, fill: true, pointRadius: 0, pointHoverRadius: 3, borderWidth: 1.5, tension: 0.15 },
   ];
 }
 

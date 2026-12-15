@@ -58,6 +58,10 @@ export const TIPS = {
   lastReplayRequest:
     "When the subscriber last asked the notifier to re-send missing ring roots. Frequent replays indicate roots are being lost or delayed in transit.",
   ringCount: "Number of distinct rings the subscriber has stored for this collection.",
+  generation:
+    "MembersSubscriber.CurrentGeneration — the leading key of RingRoots. It increments when the subscription is torn down and re-established; revisions restart with it, so only roots in the current generation are live. Anything from an earlier generation is stale history.",
+  nextScan:
+    "How far the subscriber's backfill scan has walked through this collection's ring index space. It trails 'Next idx' while the subscriber is still catching up on rings it has not yet checked for.",
   nextIdx:
     "Upper bound of the ring index space for this collection (highest index seen + 1). Used as the scan range to detect missing rings.",
   missing:

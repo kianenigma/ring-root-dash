@@ -37,7 +37,7 @@ import type {
   TimedEvent,
 } from "./domain";
 import { ringKeyStr } from "./domain";
-import type { AhApi, ChainConn, PeopleApi } from "./papi";
+import type { AhApi, AhFeatures, ChainConn, PeopleApi, PeopleFeatures } from "./papi";
 
 const EMPTY_PEOPLE: PeopleExtract = { t: null, added: [], built: [], onboard: [] };
 const EMPTY_AH: AhExtract = { t: null, events: [], updates: [] };
@@ -181,14 +181,50 @@ function hashCacheFor(client: object, store: WeakMap<object, HashCache>, make: (
   return c;
 }
 
+
+/** One ring's highest applied revision on Asset Hub at a given block. */
+interface AhRootAt {
+  id: string;
+  ri: number;
+  rev: number;
+}
+
+/**
+ * Read `MembersSubscriber.RingRoots` at a block, collapsed to one row per ring.
+ *
+ * The map is keyed `[generation, collection, ringIndex]`. A generation bump (a
+ * resubscription) restarts revisions from scratch, so mixing generations would make
+ * revisions non-monotonic and strand rings under keys that are no longer live. Only
+ * the highest generation present at that block is kept — derived from the entries we
+ * already fetched, so this still costs exactly one storage read.
+ */
+async function ringRootsAt(
+  api: AhApi,
+  at: { at: "finalized" | "best" | Hex },
+): Promise<AhRootAt[]> {
+  const entries = await api.query.MembersSubscriber.RingRoots.getEntries(at);
+  let generation = -1;
+  for (const e of entries) generation = Math.max(generation, e.keyArgs[0]);
+  const out: AhRootAt[] = [];
+  for (const e of entries) {
+    if (e.keyArgs[0] !== generation) continue;
+    out.push({
+      id: e.keyArgs[1].asHex(),
+      ri: e.keyArgs[2],
+      rev: e.value.reduce((m: number, rec: { revision: number }) => Math.max(m, rec.revision), -1),
+    });
+  }
+  return out;
+}
+
 /**
  * Scan one window and merge it into `acc`. With no `acc`, scans the most recent
  * `windowMs` and creates a fresh accumulator. With an `acc`, scans the window
  * immediately *older* than what's already loaded and extends it.
  */
 export async function scanHistory(
-  people: ChainConn<PeopleApi>,
-  assetHub: ChainConn<AhApi>,
+  people: ChainConn<PeopleApi, PeopleFeatures>,
+  assetHub: ChainConn<AhApi, AhFeatures>,
   onProgress: ProgressFn,
   signal: AbortSignal,
   windowMs: number = HISTORY_WINDOW_MS,
@@ -220,10 +256,10 @@ export async function scanHistory(
     try {
       const [states, roots] = await Promise.all([
         assetHub.api.query.MembersSubscriber.RingCollectionStates.getEntries({ at: "finalized" }),
-        assetHub.api.query.MembersSubscriber.RingRoots.getEntries({ at: "finalized" }),
+        ringRootsAt(assetHub.api, { at: "finalized" }),
       ]);
       for (const e of states) subscribed.add(e.keyArgs[0].asHex());
-      for (const e of roots) subscribed.add(e.keyArgs[0].asHex());
+      for (const r of roots) subscribed.add(r.id);
     } catch (err) {
       notes.push(`Could not read AH subscribed collections: ${(err as Error).message}`);
     }
@@ -499,10 +535,7 @@ export async function scanHistory(
     const updates: Array<{ id: string; ri: number; rev: number }> = [];
     if (ringChanging) {
       try {
-        for (const e of await assetHub.api.query.MembersSubscriber.RingRoots.getEntries({ at: h })) {
-          const rev = e.value.reduce((m, rec) => Math.max(m, rec.revision), -1);
-          updates.push({ id: e.keyArgs[0].asHex(), ri: e.keyArgs[1], rev });
-        }
+        updates.push(...(await ringRootsAt(assetHub.api, { at: h })));
       } catch {
         /* skip this block's storage read */
       }
@@ -612,8 +645,8 @@ export async function scanHistory(
     const before = new Set<string>();
     const h = (await aHashes.hashAt(Math.max(1, acc.aMinScanned - 1))) as Hex | null;
     if (h) {
-      for (const e of await assetHub.api.query.MembersSubscriber.RingRoots.getEntries({ at: h }))
-        before.add(ringKeyStr({ identifier: e.keyArgs[0].asHex(), ringIndex: e.keyArgs[1] }));
+      for (const r of await ringRootsAt(assetHub.api, { at: h }))
+        before.add(ringKeyStr({ identifier: r.id, ringIndex: r.ri }));
     }
     acc.receivedBeforeWindow = before;
   } catch {

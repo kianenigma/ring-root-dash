@@ -63,6 +63,12 @@ export interface PeopleLive {
   collections: PeopleCollection[];
   rings: PeopleRing[];
   notifier: NotifierState;
+  /** Collections the notifier actually propagates (MembersNotifier.SubscribedCollections).
+   *  Empty when the runtime predates that storage item. */
+  subscribedCollections: string[];
+  /** Reads that failed or are absent on this runtime, e.g. after a runtime upgrade.
+   *  Rendered as a note rather than failing the whole panel. */
+  warnings: string[];
 }
 
 /** Cohort onboarding status for a collection (the people-lite #1060 case). */
@@ -97,6 +103,9 @@ export interface AhCollectionState {
   identifier: string;
   ringCount: number;
   nextRingIndex: number;
+  /** How far the subscriber's backfill scan has walked, or null on runtimes
+   *  predating `next_scan_index`. */
+  nextScanIndex: number | null;
   missingIndices: Array<{ index: number; attempts: number }>;
   deletedIndices: number[];
 }
@@ -105,6 +114,11 @@ export interface AhLive {
   chainName: string;
   finalized: number;
   subscription: string;
+  /** MembersSubscriber.CurrentGeneration — the leading key of RingRoots. Roots from
+   *  earlier generations are stale and are not shown. */
+  generation: number | null;
+  /** Reads that failed or are absent on this runtime. */
+  warnings: string[];
   processing: {
     lastProcessedSequence: bigint;
     lastBatchReceivedTimeS: bigint;

@@ -15,11 +15,23 @@ export interface Preset extends Endpoints {
   name: string;
 }
 
+/** Presets offered in the UI. The first entry is the default for a fresh browser
+ *  (no saved endpoints). Polkadot mainnet leads because it is the network this
+ *  dashboard is primarily pointed at; paseo-next comes last as the full-feature
+ *  reference network (it is the only one carrying Game/Airdrop/ProofOfInk). */
 export const PRESETS: Preset[] = [
   {
-    name: "summit",
-    people: "wss://summit-people-rpc.polkadot.io",
-    assetHub: "wss://summit-asset-hub-rpc.polkadot.io",
+    name: "polkadot",
+    people: "wss://polkadot-people-rpc.polkadot.io",
+    assetHub: "wss://polkadot-asset-hub-rpc.polkadot.io",
+  },
+  {
+    // Fork-test network of Polkadot, dashboard at https://polkadot-test.substrate.dev/.
+    // Runtime is pallet-for-pallet identical to mainnet; endpoints come from that
+    // deployment's own /api/network manifest.
+    name: "polkadot-test",
+    people: "wss://polkadot-test.substrate.dev/people",
+    assetHub: "wss://polkadot-test.substrate.dev/asset-hub",
   },
   {
     name: "paseo-next",
@@ -28,14 +40,18 @@ export const PRESETS: Preset[] = [
   },
 ];
 
-/** The summit preset — its presence drives the summit-only Stats page. */
-export const SUMMIT_PRESET = PRESETS.find((p) => p.name === "summit")!;
+/** The (retired) summit network. No longer offered as a preset, but kept so the
+ *  summit-only Stats page still unlocks when these endpoints are entered by hand. */
+export const SUMMIT_ENDPOINTS: Endpoints = {
+  people: "wss://summit-people-rpc.polkadot.io",
+  assetHub: "wss://summit-asset-hub-rpc.polkadot.io",
+};
 
 /** True when the connected endpoints are the summit network. Matches either the
- *  exact preset pair or any endpoint whose host mentions "summit", so a custom
+ *  exact endpoint pair or any endpoint whose host mentions "summit", so a custom
  *  summit RPC still unlocks the Stats page. */
 export function isSummit(e: Endpoints): boolean {
-  if (e.people === SUMMIT_PRESET.people && e.assetHub === SUMMIT_PRESET.assetHub) return true;
+  if (e.people === SUMMIT_ENDPOINTS.people && e.assetHub === SUMMIT_ENDPOINTS.assetHub) return true;
   return /summit/i.test(e.people) && /summit/i.test(e.assetHub);
 }
 
@@ -76,6 +92,39 @@ export function loadEndpoints(): Endpoints {
 
 export function saveEndpoints(e: Endpoints): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(e));
+}
+
+// ---------------- Theme ----------------
+
+/** "system" follows the OS; "light"/"dark" pin it regardless of the OS setting. */
+export type ThemePref = "system" | "light" | "dark";
+
+const THEME_KEY = "ring-root-dashboard.theme";
+
+export function loadTheme(): ThemePref {
+  try {
+    const raw = localStorage.getItem(THEME_KEY);
+    if (raw === "light" || raw === "dark" || raw === "system") return raw;
+  } catch {
+    // Storage can be unavailable (private mode, blocked cookies) — fall through.
+  }
+  return "system";
+}
+
+export function saveTheme(t: ThemePref): void {
+  try {
+    localStorage.setItem(THEME_KEY, t);
+  } catch {
+    // A theme that doesn't persist is better than a crash.
+  }
+}
+
+/** Reflect the preference onto <html>. `system` removes the attribute so the
+ *  `prefers-color-scheme` rules in styles.css take over again. */
+export function applyTheme(t: ThemePref): void {
+  const root = document.documentElement;
+  if (t === "system") root.removeAttribute("data-theme");
+  else root.setAttribute("data-theme", t);
 }
 
 /** Default history window to scan, in milliseconds (1 hour — kept short so the

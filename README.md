@@ -146,16 +146,47 @@ differs is shown with the live value rather than hidden.
 
 ## Networks
 
-Two presets (editable in the UI; the last endpoints are saved to `localStorage`):
+Three presets (editable in the UI; the last endpoints are saved to `localStorage`):
 
-| Preset       | People                                       | Asset Hub                                       |
-| ------------ | -------------------------------------------- | ----------------------------------------------- |
-| `paseo-next` | `wss://paseo-people-next-system-rpc.polkadot.io` | `wss://paseo-asset-hub-next-rpc.polkadot.io` |
-| `summit`     | `wss://summit-people-rpc.polkadot.io`        | `wss://summit-asset-hub-rpc.polkadot.io`        |
+| Preset          | People                                           | Asset Hub                                       |
+| --------------- | ------------------------------------------------ | ----------------------------------------------- |
+| `polkadot`      | `wss://polkadot-people-rpc.polkadot.io`          | `wss://polkadot-asset-hub-rpc.polkadot.io`      |
+| `polkadot-test` | `wss://polkadot-test.substrate.dev/people`       | `wss://polkadot-test.substrate.dev/asset-hub`   |
+| `paseo-next`    | `wss://paseo-people-next-system-rpc.polkadot.io` | `wss://paseo-asset-hub-next-rpc.polkadot.io`    |
 
-PAPI descriptors are generated from the paseo-next endpoints and reused for summit (same
-runtime pallets). All storage reads are wrapped defensively, so if summit metadata ever
-diverges a decode failure degrades gracefully instead of crashing the page.
+`polkadot` is the default. `polkadot-test` is the fork-test network behind
+<https://polkadot-test.substrate.dev/> (its endpoints come from that deployment's own
+`/api/network` manifest); its runtime is pallet-for-pallet identical to mainnet. The
+retired `summit` network is no longer a preset, and its RPCs no longer answer, so the
+summit-only Stats tab stays hidden.
+
+### Two runtime families
+
+The individuality pallets ship on two runtimes that are **not** type-identical, so the
+dashboard carries a descriptor set for each:
+
+- `people` / `ah` — paseo-next (`next-*-paseo`). A superset: it also has `Game`,
+  `Airdrop`, `ProofOfInk`, `Honour`, `MobRule`, `Score`.
+- `peopleDot` / `ahDot` — Polkadot mainnet (`people-polkadot` / `statemint`), which is
+  what `polkadot-test` serves too.
+
+For every pallet the dashboard reads, the two families are byte-identical, so `PeopleApi`
+and `AhApi` are plain unions and each core read typechecks against both. On connect the
+chain's own metadata picks the set (probing `Game` on People, `Psm` on Asset Hub), which
+also works for hand-entered endpoints.
+
+**Missing pallets degrade, they don't break.** Optional pallets are detected once per
+connection. A header chip names what this runtime lacks, the Setup checklist marks those
+rows `n/a` rather than "missing", and the Games & airdrops panel says which pallet it
+needs instead of rendering empty tables. Every live read is individually wrapped, so a
+storage entry that changed shape greys out one cell rather than blanking the panel.
+
+### Ring root generations
+
+`MembersSubscriber.RingRoots` on Asset Hub is keyed `[generation, collection, ringIndex]`,
+alongside `MembersSubscriber.CurrentGeneration`. A generation bump (a resubscription)
+restarts revisions, so the Live page reads only the current generation, and the history
+scanner keeps only the highest generation present at each block.
 
 ## Develop / build
 
@@ -166,11 +197,15 @@ pnpm build            # static bundle in dist/ (deploy this anywhere static)
 pnpm typecheck
 ```
 
-To regenerate the typed descriptors (e.g. after a runtime upgrade):
+To regenerate the typed descriptors (e.g. after a runtime upgrade), refresh both
+families and re-run codegen:
 
 ```bash
-pnpm papi:people      # papi add people -w wss://paseo-people-next-rpc.polkadot.io
-pnpm papi:ah          # papi add ah     -w wss://paseo-asset-hub-next-rpc.polkadot.io
+pnpm papi:people      # people    <- paseo-next People
+pnpm papi:ah          # ah        <- paseo-next Asset Hub
+pnpm papi:people-dot  # peopleDot <- Polkadot People
+pnpm papi:ah-dot      # ahDot     <- Polkadot Asset Hub
+pnpm papi:regen
 ```
 
 Built with [polkadot-api (PAPI)](https://papi.how) and Vite. Type-safe end to end.

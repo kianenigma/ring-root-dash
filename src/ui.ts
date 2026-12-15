@@ -123,6 +123,16 @@ function consoleLink(url: string): string {
   return `<a class="console-link" href="${url}" target="_blank" rel="noopener" title="Open this chain in the PAPI dev console (dev.papi.how)">↗ PAPI console</a>`;
 }
 
+/** Storage reads that failed on this chain. The panel still renders (each failed read
+ *  falls back to an empty value), so without this the loss would be invisible. */
+function readWarnings(warnings: string[]): string {
+  if (warnings.length === 0) return "";
+  return `<div class="notes" title="These storage entries could not be read — usually a pallet or field that changed in a runtime upgrade. The rest of the panel is unaffected.">
+    <strong>${warnings.length} storage read${warnings.length > 1 ? "s" : ""} unavailable on this runtime</strong>
+    ${warnings.map((w) => `<div>${escapeHtml(w)}</div>`).join("")}
+  </div>`;
+}
+
 export function renderPeopleLive(p: PeopleLive, consoleUrl: string): string {
   const collectionRows = p.collections
     .map(
@@ -153,6 +163,7 @@ export function renderPeopleLive(p: PeopleLive, consoleUrl: string): string {
   return `
   <section class="panel">
     <h2>People <small>${escapeHtml(p.chainName)} · #${p.finalized}</small>${consoleLink(consoleUrl)}</h2>
+    ${readWarnings(p.warnings)}
     ${cohortBanner(p.collections)}
     <div class="cards">
       <div class="card" title="${TIPS.registeredMembers}"><div class="k">Registered members</div><div class="v">${p.totalActiveMembers}</div></div>
@@ -198,7 +209,7 @@ export function renderAhLive(a: AhLive, consoleUrl: string): string {
         : "—";
       const deleted = c.deletedIndices.length ? c.deletedIndices.join(", ") : "—";
       const cls = c.missingIndices.length ? "warn" : "";
-      return `<tr class="${cls}"${identAttr(c.identifier)}>${identCell(c.identifier)}<td>${c.ringCount}</td><td>${c.nextRingIndex}</td><td>${escapeHtml(missing)}</td><td>${escapeHtml(deleted)}</td></tr>`;
+      return `<tr class="${cls}"${identAttr(c.identifier)}>${identCell(c.identifier)}<td>${c.ringCount}</td><td>${c.nextRingIndex}</td><td>${c.nextScanIndex ?? "—"}</td><td>${escapeHtml(missing)}</td><td>${escapeHtml(deleted)}</td></tr>`;
     })
     .join("");
 
@@ -226,6 +237,7 @@ export function renderAhLive(a: AhLive, consoleUrl: string): string {
   return `
   <section class="panel">
     <h2>Asset Hub <small>${escapeHtml(a.chainName)} · #${a.finalized}</small>${consoleLink(consoleUrl)}</h2>
+    ${readWarnings(a.warnings)}
     <div class="cards">
       <div class="card" title="${TIPS.subscription}"><div class="k">Subscription</div><div class="v small">${escapeHtml(a.subscription)}</div></div>
       <div class="card" title="${TIPS.ringCollections}"><div class="k">Ring collections</div><div class="v">${a.collections.length}</div></div>
@@ -237,14 +249,15 @@ export function renderAhLive(a: AhLive, consoleUrl: string): string {
       <tr>${th("Last processed sequence", TIPS.lastProcessedSeq)}<td>${pr.lastProcessedSequence}</td></tr>
       <tr>${th("Last batch received", TIPS.lastBatchReceived)}<td>${fmtTime(pr.lastBatchReceivedTimeS, "s")} (${fmtAgo(pr.lastBatchReceivedTimeS)})</td></tr>
       <tr>${th("Last replay request", TIPS.lastReplayRequest)}<td>${pr.lastReplayRequestTimeS > 0n ? `${fmtTime(pr.lastReplayRequestTimeS, "s")} (${fmtAgo(pr.lastReplayRequestTimeS)})` : "—"}</td></tr>
+      <tr>${th("Generation", TIPS.generation)}<td>${a.generation ?? "—"}</td></tr>
     </table>
 
     ${table({
       id: "ah-collection-states",
       title: "Collection states",
-      head: `${th("Identifier", TIPS.identifier)}${th("Ring count", TIPS.ringCount)}${th("Next idx", TIPS.nextIdx)}${th("Missing (attempts)", TIPS.missing)}${th("Deleted", TIPS.deleted)}`,
+      head: `${th("Identifier", TIPS.identifier)}${th("Ring count", TIPS.ringCount)}${th("Next idx", TIPS.nextIdx)}${th("Next scan", TIPS.nextScan)}${th("Missing (attempts)", TIPS.missing)}${th("Deleted", TIPS.deleted)}`,
       rows: stateRows,
-      cols: 5,
+      cols: 6,
       searchable: true,
     })}
 

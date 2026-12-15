@@ -7,11 +7,22 @@
 // (one snapshot on connect, manual refresh).
 
 import "./styles.css";
-import { type Endpoints, isSummit, loadEndpoints, papiConsoleUrl, PRESETS, saveEndpoints } from "./config";
+import {
+  applyTheme,
+  type Endpoints,
+  isSummit,
+  loadEndpoints,
+  loadTheme,
+  papiConsoleUrl,
+  PRESETS,
+  saveEndpoints,
+  saveTheme,
+  type ThemePref,
+} from "./config";
 import { computeInTransit, fetchAhLive, fetchPeopleLive } from "./live";
 import type { AhLive, HistoryResult, PeopleLive } from "./domain";
 import { deriveHistory, type HistoryAcc, scanHistory, type Progress } from "./history";
-import { connect, type Connections, disconnect } from "./papi";
+import { connect, type Connections, disconnect, missingPallets } from "./papi";
 import { cacheStats, clearCache, exportCache, importCache } from "./cache";
 import {
   deriveStats,
@@ -78,6 +89,8 @@ interface AppState {
   page: "live" | "history" | "setup" | "stats";
   /** Per-table collapse/filter state, keyed by table id; survives live re-renders. */
   tableUi: Map<string, { collapsed: boolean; filter: string }>;
+  /** Colour theme preference (persisted); "system" follows the OS. */
+  theme: ThemePref;
 }
 
 const state: AppState = {
@@ -102,30 +115,65 @@ const state: AppState = {
   statsLastSync: 0,
   page: "live",
   tableUi: new Map(),
+  theme: loadTheme(),
 };
 
+// Apply the stored theme before the first paint, so a dark-theme reload never
+// flashes the light palette.
+applyTheme(state.theme);
+
 const app = document.querySelector<HTMLDivElement>("#app")!;
+
+/** The three theme choices, in the order they appear in the header. */
+const THEME_OPTIONS: Array<{ value: ThemePref; label: string; icon: string; title: string }> = [
+  { value: "system", label: "Auto", icon: "◐", title: "Follow the operating system" },
+  { value: "light", label: "Light", icon: "☀", title: "Always light" },
+  { value: "dark", label: "Dark", icon: "☾", title: "Always dark" },
+];
 
 function shell(): string {
   const presetOptions = PRESETS.map((p) => `<option value="${p.name}">${p.name}</option>`).join("");
   return `
   <header>
-    <h1>Ring Root Propagation Dashboard</h1>
-    <div class="controls">
-      <label title="Switch the People + Asset Hub endpoint pair. Choose a preset or edit the fields for a custom network.">Preset
-        <select id="preset"><option value="">custom</option>${presetOptions}</select>
-      </label>
-      <label title="People chain RPC (members pallet + members-notifier).">People RPC <input id="ep-people" size="42" value="${escapeHtml(state.endpoints.people)}" /></label>
-      <label title="Asset Hub chain RPC (members-subscriber).">Asset Hub RPC <input id="ep-ah" size="42" value="${escapeHtml(state.endpoints.assetHub)}" /></label>
-      <button id="connect" title="Connect to the endpoints above and start live subscriptions. Live panels then update on every finalized block — no manual refresh.">Connect</button>
+    <div class="masthead">
+      <h1>Ring Root Propagation</h1>
+      <div class="masthead-tools">
+        <label class="preset-pick" title="Switch the People + Asset Hub endpoint pair. Choose a preset or edit the fields below for a custom network.">Network
+          <select id="preset"><option value="">custom</option>${presetOptions}</select>
+        </label>
+        <div class="theme-pick" role="group" aria-label="Colour theme" title="Colour theme. 'Auto' follows your operating system; Light and Dark pin it.">
+          ${THEME_OPTIONS.map(
+            (t) =>
+              `<button type="button" class="theme-opt" data-theme-opt="${t.value}" aria-pressed="false" title="${t.title}"><span aria-hidden="true">${t.icon}</span><span class="visually-hidden">${t.label}</span></button>`,
+          ).join("")}
+        </div>
+      </div>
     </div>
-    <div class="tabs">
-      <button class="tab active" data-page="live" title="Current state, read live from chain storage on every finalized block.">Live</button>
-      <button class="tab" data-page="history" title="Accurate full-block scan of the last day: register → ring built → received on AH.">History</button>
-      <button class="tab" data-page="setup" title="Verify the initial-setup steps (assets, pools, chunks, collections, invites, games, airdrops) and show the live values used.">Setup</button>
-      <button class="tab hidden" data-page="stats" id="stats-tab" title="Summit usage statistics, accumulated from the start of the summit (2026-06-18 09:00 CET) to the chain tip. Summit network only.">Stats</button>
+    <div class="pipeline" id="pipeline">
+      <div class="node node-people">
+        <div class="node-name"><span class="node-dot"></span>People chain</div>
+        <label title="People chain RPC (members pallet + members-notifier). Rings are built here."><span class="visually-hidden">People RPC</span><input id="ep-people" value="${escapeHtml(state.endpoints.people)}" placeholder="wss://…" spellcheck="false" /></label>
+      </div>
+      <div class="link">
+        <span class="link-label" title="Ring roots built on People are notified to Asset Hub over XCM; this dashboard measures that propagation.">ring roots</span>
+        <span class="link-line"></span>
+        <button id="connect" title="Connect to both endpoints and start live subscriptions. Live panels then update on every finalized block — no manual refresh.">Connect</button>
+      </div>
+      <div class="node node-ah">
+        <div class="node-name"><span class="node-dot"></span>Asset Hub</div>
+        <label title="Asset Hub chain RPC (members-subscriber). Ring roots are received here."><span class="visually-hidden">Asset Hub RPC</span><input id="ep-ah" value="${escapeHtml(state.endpoints.assetHub)}" placeholder="wss://…" spellcheck="false" /></label>
+      </div>
     </div>
-    <div id="status" class="status"></div>
+    <div class="header-foot">
+      <nav class="tabs">
+        <button class="tab active" data-page="live" title="Current state, read live from chain storage on every finalized block.">Live</button>
+        <button class="tab" data-page="history" title="Accurate full-block scan of the last day: register → ring built → received on AH.">History</button>
+        <button class="tab" data-page="setup" title="Verify the initial-setup steps (assets, pools, chunks, collections, invites, games, airdrops) and show the live values used.">Setup</button>
+        <button class="tab hidden" data-page="stats" id="stats-tab" title="Summit usage statistics, accumulated from the start of the summit (2026-06-18 09:00 CET) to the chain tip. Summit network only.">Stats</button>
+      </nav>
+      <div id="status" class="status"></div>
+      <div id="runtime-chip" class="runtime-chip hidden"></div>
+    </div>
   </header>
   <main>
     <div id="live-page" class="page">
@@ -197,6 +245,44 @@ function setStatus(msg: string, kind: "" | "ok" | "bad" = ""): void {
   const el = document.querySelector<HTMLDivElement>("#status")!;
   el.className = `status ${kind}`;
   el.textContent = msg;
+}
+
+/** Apply a theme preference: persist it, reflect it on <html>, light up the matching
+ *  header button, and redraw the charts (Chart.js bakes colours in at draw time, so
+ *  it cannot pick up the new CSS variables on its own). */
+function setTheme(t: ThemePref): void {
+  state.theme = t;
+  saveTheme(t);
+  applyTheme(t);
+  for (const b of document.querySelectorAll<HTMLElement>(".theme-opt")) {
+    const on = b.getAttribute("data-theme-opt") === t;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  }
+  redrawAllCharts();
+}
+
+/** Name the pallets the connected People runtime does not carry, so the sections that
+ *  read them read as "unavailable here" rather than silently empty. */
+function setRuntimeChip(conns: Connections | null): void {
+  const el = document.querySelector<HTMLDivElement>("#runtime-chip")!;
+  const absent = conns ? missingPallets(conns.people.features) : [];
+  if (!conns || absent.length === 0) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  el.classList.remove("hidden");
+  el.title = `This People runtime (${conns.people.features.family}) does not include ${absent.join(", ")}. Sections that read them are unavailable, not broken.`;
+  el.textContent = `not on this runtime: ${absent.join(", ")}`;
+}
+
+/** The header pipeline's link between the two chains: animating while live blocks
+ *  arrive, red once a chain read or subscription has failed, plain otherwise. */
+function setLink(kind: "idle" | "live" | "down"): void {
+  const el = document.querySelector<HTMLDivElement>("#pipeline")!;
+  el.classList.toggle("live", kind === "live");
+  el.classList.toggle("down", kind === "down");
 }
 
 function setProgress(p: Progress | null): void {
@@ -312,6 +398,7 @@ function liveStatus(): void {
   const p = state.people ? `People #${state.people.finalized}` : "People …";
   const a = state.assetHub ? `AH #${state.assetHub.finalized}` : "AH …";
   setStatus(`Live · ${p} · ${a} · ${new Date().toLocaleTimeString(undefined, { hour12: false })}`, "ok");
+  setLink("live");
 }
 
 function renderHistorySection(): void {
@@ -323,6 +410,13 @@ function renderHistorySection(): void {
   // The chart is a canvas hydrated by Chart.js, so it must be (re)drawn after the
   // panel's innerHTML is swapped in (or torn down when there's no history).
   drawTimingChart(el, state.history);
+}
+
+/** Redraw every chart on the page. Chart.js resolves colours from CSS variables once,
+ *  at construction, so a theme change needs an explicit rebuild — nothing else does. */
+function redrawAllCharts(): void {
+  renderHistorySection();
+  if (state.statsResult) redrawStatsCharts();
 }
 
 /** Open the full-screen chart modal with a snapshot of the current history. */
@@ -545,12 +639,18 @@ function startLiveSubscriptions(conns: Connections): void {
           liveStatus();
           maybeSyncStatsLive();
         })
-        .catch((e) => setStatus(`People read failed: ${(e as Error).message}`, "bad"))
+        .catch((e) => {
+          setLink("down");
+          setStatus(`People read failed: ${(e as Error).message}`, "bad");
+        })
         .finally(() => {
           state.peopleBusy = false;
         });
     },
-    error: (e) => setStatus(`People subscription error: ${(e as Error).message}`, "bad"),
+    error: (e) => {
+      setLink("down");
+      setStatus(`People subscription error: ${(e as Error).message}`, "bad");
+    },
   });
 
   const ahSub = conns.assetHub.client.finalizedBlock$.subscribe({
@@ -564,18 +664,24 @@ function startLiveSubscriptions(conns: Connections): void {
           liveStatus();
           maybeSyncStatsLive();
         })
-        .catch((e) => setStatus(`AH read failed: ${(e as Error).message}`, "bad"))
+        .catch((e) => {
+          setLink("down");
+          setStatus(`AH read failed: ${(e as Error).message}`, "bad");
+        })
         .finally(() => {
           state.ahBusy = false;
         });
     },
-    error: (e) => setStatus(`AH subscription error: ${(e as Error).message}`, "bad"),
+    error: (e) => {
+      setLink("down");
+      setStatus(`AH subscription error: ${(e as Error).message}`, "bad");
+    },
   });
 
   state.subs.push(peopleSub, ahSub);
 }
 
-function doConnect(): void {
+async function doConnect(): Promise<void> {
   const people = document.querySelector<HTMLInputElement>("#ep-people")!.value.trim();
   const assetHub = document.querySelector<HTMLInputElement>("#ep-ah")!.value.trim();
   if (!people || !assetHub) {
@@ -593,6 +699,14 @@ function doConnect(): void {
   // Clear stale state (it belongs to the previous network).
   state.people = null;
   state.assetHub = null;
+  // Abort any in-flight history scan first: it is reading the endpoints we just tore
+  // down, and `doLoadHistory` refuses to start while one is running — so without this
+  // a reconnect would leave the previous network's scan alive and rendering its
+  // results, and silently skip the scan for the network we just switched to. Drop the
+  // reference straight away: abort() rejects the scan asynchronously, so waiting for
+  // its own cleanup would still block the new scan a few lines below.
+  state.historyAbort?.abort();
+  state.historyAbort = null;
   state.history = null;
   state.historyAcc = null;
   state.historyAutoStarted = false;
@@ -612,9 +726,13 @@ function doConnect(): void {
   updateStatsTab();
 
   setStatus("Connecting…");
+  setLink("idle");
+  setRuntimeChip(null);
   try {
-    state.conns = connect(state.endpoints);
-    startLiveSubscriptions(state.conns);
+    const conns = await connect(state.endpoints);
+    state.conns = conns;
+    setRuntimeChip(conns);
+    startLiveSubscriptions(conns);
     // Auto-start a 1-hour history scan for this connection (runs in background).
     if (!state.historyAutoStarted) {
       state.historyAutoStarted = true;
@@ -628,6 +746,8 @@ function doConnect(): void {
       void doLoadStats(true);
     }
   } catch (e) {
+    setLink("down");
+    setRuntimeChip(null);
     setStatus(`Connect failed: ${(e as Error).message}`, "bad");
   }
 }
@@ -738,16 +858,27 @@ async function doLoadHistory(windowMs: number): Promise<void> {
     if ((e as Error).name === "AbortError") setStatus("History scan stopped.", "");
     else setStatus(`History scan failed: ${(e as Error).message}`, "bad");
   } finally {
-    setProgress(null);
-    stopBtn.classList.add("hidden");
-    for (const b of loadBtns) b.disabled = false;
-    state.historyAbort = null;
+    // Only tear down the UI if this scan is still the current one. A reconnect
+    // aborts the previous scan and starts a new one immediately, so the loser's
+    // cleanup must not re-enable the buttons or clear the winner's controller.
+    if (state.historyAbort === abort) {
+      setProgress(null);
+      stopBtn.classList.add("hidden");
+      for (const b of loadBtns) b.disabled = false;
+      state.historyAbort = null;
+    }
     void refreshCacheStat();
   }
 }
 
 function wire(): void {
-  document.querySelector("#connect")!.addEventListener("click", () => doConnect());
+  document.querySelector("#connect")!.addEventListener("click", () => void doConnect());
+  for (const b of document.querySelectorAll<HTMLElement>(".theme-opt"))
+    b.addEventListener("click", () => setTheme(b.getAttribute("data-theme-opt") as ThemePref));
+  // While on "system", follow the OS if it flips mid-session.
+  window
+    .matchMedia("(prefers-color-scheme: dark)")
+    .addEventListener("change", () => state.theme === "system" && redrawAllCharts());
   for (const b of document.querySelectorAll<HTMLElement>(".load-history"))
     b.addEventListener("click", () => void doLoadHistory(Number(b.getAttribute("data-window"))));
   document.querySelector("#stop-history")!.addEventListener("click", () => state.historyAbort?.abort());
@@ -903,7 +1034,8 @@ const matching = PRESETS.find(
 );
 if (matching) document.querySelector<HTMLSelectElement>("#preset")!.value = matching.name;
 wire();
+setTheme(state.theme);
 // Restore the active tab from the URL hash (default: live) so a reload keeps it.
 setPage(pageFromHash());
 void refreshCacheStat();
-doConnect();
+void doConnect();

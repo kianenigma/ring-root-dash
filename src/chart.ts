@@ -17,6 +17,8 @@ import type { HistoryResult, RegistrationDelay } from "./domain";
 import { fmtDuration } from "./format";
 
 Chart.register(...registerables, zoomPlugin);
+Chart.defaults.font.family = cssVar("--font-ui", "system-ui, sans-serif");
+Chart.defaults.font.size = 11;
 
 /** The inline (History page) chart, and the optional full-screen modal chart. */
 let instance: Chart | null = null;
@@ -99,12 +101,16 @@ function cssVar(name: string, fallback: string): string {
 /** Build the full Chart.js config from the history data — shared by the inline
  *  chart and the full-screen modal. */
 function buildConfig(h: HistoryResult): ChartConfiguration<"line", { x: number; y: number }[]> {
-  const warn = cssVar("--warn", "#fbbf24");
-  const bad = cssVar("--bad", "#f87171");
-  const accent = cssVar("--accent", "#6ea8fe");
-  const muted = cssVar("--muted", "#9aa3b2");
-  const text = cssVar("--text", "#e6e9ef");
-  const border = cssVar("--border", "#2a2f3a");
+  // Stage colours follow chain identity: the People-side stage in the People colour,
+  // the hop to Asset Hub in the AH colour, and the end-to-end total in the accent.
+  const stagePeople = cssVar("--series-a", "#552bbf");
+  const stageAh = cssVar("--series-b", "#007cc2");
+  const stageTotal = cssVar("--series-c", "#e6007a");
+  const bad = cssVar("--bad", "#c62839");
+  const muted = cssVar("--muted", "#666c7d");
+  const text = cssVar("--text", "#15171f");
+  const border = cssVar("--border", "#dcdfe7");
+  const fontUi = cssVar("--font-ui", "system-ui, sans-serif");
 
   const dataset = (label: string, color: string, pick: (r: RegistrationDelay) => number | null) => ({
     label,
@@ -136,7 +142,7 @@ function buildConfig(h: HistoryResult): ChartConfiguration<"line", { x: number; 
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = bad;
-      ctx.font = "11px ui-sans-serif, system-ui, sans-serif";
+      ctx.font = `11px ${fontUi}`;
       ctx.textAlign = "right";
       ctx.textBaseline = "bottom";
       ctx.fillText(`slow ≥ ${fmtDuration(SLOW_LAG_MS)}`, right - 4, y - 3);
@@ -148,9 +154,9 @@ function buildConfig(h: HistoryResult): ChartConfiguration<"line", { x: number; 
     type: "line",
     data: {
       datasets: [
-        dataset("reg→onboard", warn, (r) => r.onboardMs),
-        dataset("onboard→AH", bad, (r) => r.propagationMs),
-        dataset("total", accent, (r) => r.totalMs),
+        dataset("reg→onboard", stagePeople, (r) => r.onboardMs),
+        dataset("onboard→AH", stageAh, (r) => r.propagationMs),
+        dataset("total", stageTotal, (r) => r.totalMs),
       ],
     },
     options: {

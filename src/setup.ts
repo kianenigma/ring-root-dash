@@ -9,7 +9,8 @@
 // from a People + Asset Hub connection alone and are reported as "n/a".
 
 import { fmtUnits, shortHex } from "./format";
-import type { AhApi, ChainConn, Connections, PeopleApi } from "./papi";
+import type { AhApi, AhFeatures, ChainConn, Connections, PeopleApi, PeopleFeatures } from "./papi";
+import { extendedPeople, missingPallets } from "./papi";
 
 // ---------- Expected values (from scripts/initial-setup/config-*.env) ----------
 
@@ -210,7 +211,10 @@ export interface GameSchedule {
   playTimeS: number;
   rounds: number;
   maxGroupSize: number;
+  /** First attached airdrop prize, or null when the schedule carries none. */
   prize: PrizeView | null;
+  /** How many airdrops the schedule attaches (a schedule may carry several). */
+  airdropCount: number;
 }
 
 export interface CurrentGame {
@@ -231,7 +235,8 @@ export interface PhaseDurations {
   postShuffleMarginS: number;
   reportingS: number;
   playerProcessS: number;
-  airdropClaimWindowS: number;
+  /** Removed from newer runtimes (the claim window is now per-airdrop). */
+  airdropClaimWindowS: number | null;
 }
 
 export interface AirdropEvent {
@@ -298,8 +303,10 @@ export interface SetupState {
   fetchedAt: number;
   people: PeopleSetup;
   assetHub: AhSetup;
-  /** Per-storage-item read failures (typically a pallet missing on this network). */
+  /** Per-storage-item read failures (typically a metadata change on this network). */
   notes: string[];
+  /** Pallets this runtime does not carry at all, so their sections can say so. */
+  missingPallets: string[];
 }
 
 // ---------- Fetch ----------
@@ -347,16 +354,26 @@ function prizeView(p: {
   };
 }
 
-async function fetchPeopleSetup(conn: ChainConn<PeopleApi>, q: Q): Promise<PeopleSetup> {
+async function fetchPeopleSetup(
+  conn: ChainConn<PeopleApi, PeopleFeatures>,
+  q: Q,
+): Promise<PeopleSetup> {
   const { api } = conn;
   const head = await conn.client.getFinalizedBlock();
+
+  // Game / Airdrop / ProofOfInk ship only on the paseo-next family. On a runtime
+  // without them there is nothing to read, so skip those reads entirely rather than
+  // firing a dozen doomed queries and filling `notes` with decode errors — the
+  // missing pallets are reported once, by the caller, from `conn.features`.
+  const ext = extendedPeople(conn);
+  const skip = async () => null;
 
   const [
     proxiesRaw,
     assetsRaw,
     metaRaw,
     ratesRaw,
-    coinageRaw,
+    _coinageRemoved,
     chunksRaw,
     peopleCreated,
     liteCreated,
@@ -381,7 +398,10 @@ async function fetchPeopleSetup(conn: ChainConn<PeopleApi>, q: Q): Promise<Peopl
     q("People AssetRate.ConversionRateToNative", () =>
       api.query.AssetRate.ConversionRateToNative.getEntries(AT),
     ),
-    q("People Coinage.UnderlyingAssetId", () => api.query.Coinage.UnderlyingAssetId.getValue(AT)),
+    // `Coinage.UnderlyingAssetId` no longer exists in either runtime family — the
+    // pallet moved to per-instance asset mapping. Nothing to read, so the 03f check
+    // reports "n/a" rather than pretending the setup step failed.
+    skip(),
     q("People ChunksManager.Chunks", () => api.query.ChunksManager.Chunks.getEntries(AT)),
     q("People People.PeopleCollectionCreated", () =>
       api.query.People.PeopleCollectionCreated.getValue(AT),
@@ -393,22 +413,32 @@ async function fetchPeopleSetup(conn: ChainConn<PeopleApi>, q: Q): Promise<Peopl
     q("People MembersNotifier.Subscribers", () =>
       api.query.MembersNotifier.Subscribers.getEntries(AT),
     ),
-    q("People ProofOfInk.DesignFamilies", () => api.query.ProofOfInk.DesignFamilies.getEntries(AT)),
-    q("People ProofOfInk.AvailableInvites", () =>
-      api.query.ProofOfInk.AvailableInvites.getEntries(AT),
-    ),
-    q("People Game.AvailableInvites", () => api.query.Game.AvailableInvites.getEntries(AT)),
+    ext
+      ? q("People ProofOfInk.DesignFamilies", () => ext.query.ProofOfInk.DesignFamilies.getEntries(AT))
+      : skip(),
+    ext
+      ? q("People ProofOfInk.AvailableInvites", () => ext.query.ProofOfInk.AvailableInvites.getEntries(AT))
+      : skip(),
+    ext ? q("People Game.AvailableInvites", () => ext.query.Game.AvailableInvites.getEntries(AT)) : skip(),
     q("People PeopleLite.AttestationAllowance", () =>
       api.query.PeopleLite.AttestationAllowance.getEntries(AT),
     ),
-    q("People Game.GameSchedules", () => api.query.Game.GameSchedules.getValue(AT)),
-    q("People Game.Game", () => api.query.Game.Game.getValue(AT)),
-    q("People Game.GameIndex", () => api.query.Game.GameIndex.getValue(AT)),
-    q("People Game.StoredPhaseDurations", () => api.query.Game.StoredPhaseDurations.getValue(AT)),
-    q("People Game.PlayDepositAmount", () => api.query.Game.PlayDepositAmount.getValue(AT)),
-    q("People Airdrop.Events", () => api.query.Airdrop.Events.getEntries(AT)),
-    q("People Airdrop.SupportedAssets", () => api.query.Airdrop.SupportedAssets.getEntries(AT)),
-    q("People Airdrop.ActionSchedule", () => api.query.Airdrop.ActionSchedule.getEntries(AT)),
+    ext ? q("People Game.GameSchedules", () => ext.query.Game.GameSchedules.getValue(AT)) : skip(),
+    ext ? q("People Game.Game", () => ext.query.Game.Game.getValue(AT)) : skip(),
+    ext ? q("People Game.GameIndex", () => ext.query.Game.GameIndex.getValue(AT)) : skip(),
+    ext
+      ? q("People Game.StoredPhaseDurations", () => ext.query.Game.StoredPhaseDurations.getValue(AT))
+      : skip(),
+    ext
+      ? q("People Game.PlayDepositAmount", () => ext.query.Game.PlayDepositAmount.getValue(AT))
+      : skip(),
+    ext ? q("People Airdrop.Events", () => ext.query.Airdrop.Events.getEntries(AT)) : skip(),
+    ext
+      ? q("People Airdrop.SupportedAssets", () => ext.query.Airdrop.SupportedAssets.getEntries(AT))
+      : skip(),
+    ext
+      ? q("People Airdrop.ActionSchedule", () => ext.query.Airdrop.ActionSchedule.getEntries(AT))
+      : skip(),
   ]);
 
   // Join asset details with metadata by location display string.
@@ -458,9 +488,11 @@ async function fetchPeopleSetup(conn: ChainConn<PeopleApi>, q: Q): Promise<Peopl
 
   let currentGame: CurrentGame | null = null;
   if (currentGameRaw) {
-    const participants = await q("People Game.GameParticipantCount", () =>
-      api.query.Game.GameParticipantCount.getValue(currentGameRaw.index, AT),
-    );
+    const participants = ext
+      ? await q("People Game.GameParticipantCount", () =>
+          ext.query.Game.GameParticipantCount.getValue(currentGameRaw.index, AT),
+        )
+      : null;
     currentGame = {
       index: currentGameRaw.index,
       stateType: currentGameRaw.state.type,
@@ -483,7 +515,7 @@ async function fetchPeopleSetup(conn: ChainConn<PeopleApi>, q: Q): Promise<Peopl
           .map((e) => ({ loc: locView(e.keyArgs[0]), rate: e.value }))
           .sort((a, b) => a.loc.display.localeCompare(b.loc.display))
       : null,
-    coinageUnderlying: coinageRaw ? locView(coinageRaw) : null,
+    coinageUnderlying: null,
     chunks,
     peopleCollectionCreated: peopleCreated,
     liteCollectionCreated: liteCreated,
@@ -524,7 +556,8 @@ async function fetchPeopleSetup(conn: ChainConn<PeopleApi>, q: Q): Promise<Peopl
             playTimeS: s.game_play_time,
             rounds: s.rounds,
             maxGroupSize: s.max_group_size,
-            prize: s.airdrop_prize ? prizeView(s.airdrop_prize) : null,
+            prize: s.airdrops.length > 0 ? prizeView(s.airdrops[0].prize) : null,
+            airdropCount: s.airdrops.length,
           }))
           .sort((a, b) => a.playTimeS - b.playTimeS)
       : null,
@@ -537,7 +570,7 @@ async function fetchPeopleSetup(conn: ChainConn<PeopleApi>, q: Q): Promise<Peopl
           postShuffleMarginS: durationsRaw.post_shuffle_margin,
           reportingS: durationsRaw.reporting,
           playerProcessS: durationsRaw.player_process,
-          airdropClaimWindowS: durationsRaw.airdrop_claim_window,
+          airdropClaimWindowS: null,
         }
       : null,
     playDeposit,
@@ -572,7 +605,7 @@ async function fetchPeopleSetup(conn: ChainConn<PeopleApi>, q: Q): Promise<Peopl
   };
 }
 
-async function fetchAhSetup(conn: ChainConn<AhApi>, q: Q): Promise<AhSetup> {
+async function fetchAhSetup(conn: ChainConn<AhApi, AhFeatures>, q: Q): Promise<AhSetup> {
   const { api } = conn;
   const head = await conn.client.getFinalizedBlock();
 
@@ -607,7 +640,9 @@ async function fetchAhSetup(conn: ChainConn<AhApi>, q: Q): Promise<AhSetup> {
         }),
       ),
       q("AH AssetConversion.Pools", () => api.query.AssetConversion.Pools.getEntries(AT)),
-      q("AH AliasAccounts.AliasFee", () => api.query.AliasAccounts.AliasFee.getValue(AT)),
+      // `AliasAccounts.AliasFee` was removed from the runtime; the 06c check below
+      // reports "n/a" instead of a false failure.
+      Promise.resolve(null),
       q("AH DotnsGateway.DispatcherAddress", () =>
         api.query.DotnsGateway.DispatcherAddress.getValue(AT),
       ),
@@ -659,7 +694,13 @@ export async function fetchSetup(conns: Connections): Promise<SetupState> {
     fetchPeopleSetup(conns.people, q),
     fetchAhSetup(conns.assetHub, q),
   ]);
-  return { fetchedAt: Date.now(), people, assetHub, notes };
+  // One line for the whole absent-pallet story, ahead of any per-entry failures.
+  const absent = missingPallets(conns.people.features);
+  if (absent.length > 0)
+    notes.unshift(
+      `Not deployed on this People runtime: ${absent.join(", ")} — the sections that read them are unavailable, not failing.`,
+    );
+  return { fetchedAt: Date.now(), people, assetHub, notes, missingPallets: absent };
 }
 
 // ---------- Checklist derivation ----------
@@ -713,6 +754,10 @@ export function deriveChecks(s: SetupState): CheckRow[] {
     );
   const ahAsset = (id: number) => (a.assets ?? []).find((x) => x.id === id);
   const unreadable = (section: unknown): section is null => section === null;
+  /** Why a section is null: the pallet isn't in this runtime, or the read failed.
+   *  "Not deployed" is a fact about the network; "unreadable" is a fault. */
+  const absence = (pallet: string) =>
+    s.missingPallets.includes(pallet) ? `not deployed on this runtime` : "unreadable (see notes)";
 
   // -- Steps that need the relay chain or per-network accounts --
   rows.push({
@@ -823,10 +868,10 @@ export function deriveChecks(s: SetupState): CheckRow[] {
       step: "03f",
       title: "Coinage underlying asset = XTRNL",
       chain: "People",
-      status: !u ? "bad" : u.generalIndex === EXPECTED.XTRNL.id ? "ok" : "warn",
+      status: !u ? "na" : u.generalIndex === EXPECTED.XTRNL.id ? "ok" : "warn",
       values: u
         ? `${u.display}${u.generalIndex === EXPECTED.XTRNL.id ? "" : ` · expected GeneralIndex ${EXPECTED.XTRNL.id}`}`
-        : "not set (or unreadable — see notes)",
+        : "Coinage.UnderlyingAssetId no longer exists in this runtime",
     });
   }
 
@@ -950,10 +995,10 @@ export function deriveChecks(s: SetupState): CheckRow[] {
     title: "Alias fee set (AliasAccounts)",
     chain: "Asset Hub",
     status:
-      a.aliasFee === null ? "bad" : a.aliasFee === EXPECTED.ALIAS_FEE ? "ok" : "warn",
+      a.aliasFee === null ? "na" : a.aliasFee === EXPECTED.ALIAS_FEE ? "ok" : "warn",
     values:
       a.aliasFee === null
-        ? "not set (or unreadable — see notes)"
+        ? "AliasAccounts.AliasFee no longer exists in this runtime"
         : `${a.aliasFee} planck${a.aliasFee === EXPECTED.ALIAS_FEE ? "" : ` · expected ${EXPECTED.ALIAS_FEE}`}`,
   });
 
@@ -1056,7 +1101,7 @@ export function deriveChecks(s: SetupState): CheckRow[] {
             ? "warn"
             : "bad",
       values: unreadable(p.designFamilies)
-        ? "ProofOfInk.DesignFamilies unreadable (see notes)."
+        ? `ProofOfInk.DesignFamilies ${absence("ProofOfInk")}.`
         : `${n} / ${EXPECTED.DESIGN_FAMILIES} families — see Design families table.`,
     });
   }
@@ -1065,7 +1110,7 @@ export function deriveChecks(s: SetupState): CheckRow[] {
   {
     const fmt = (xs: AccountAmount[] | null, what: string) =>
       xs === null
-        ? `${what}: unreadable`
+        ? `${what}: ${absence(what)}`
         : xs.length
           ? `${what}: ${xs.length} account(s), max ${Math.max(...xs.map((x) => x.amount)).toLocaleString("en-US")}`
           : `${what}: none`;
@@ -1089,7 +1134,7 @@ export function deriveChecks(s: SetupState): CheckRow[] {
       (a.dotnsAllowances ?? []).some((x) => x.amount > 0);
     const fmt = (xs: AccountAmount[] | null, what: string) =>
       xs === null
-        ? `${what}: unreadable`
+        ? `${what}: ${absence(what)}`
         : xs.length
           ? `${what}: ${xs.length} account(s), max ${Math.max(...xs.map((x) => x.amount)).toLocaleString("en-US")}`
           : `${what}: none`;

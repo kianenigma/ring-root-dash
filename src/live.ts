@@ -1,6 +1,11 @@
 // Fetch the current (live) state from both chains.
+//
+// Every storage read goes through `collect()`, which turns a failure into a note
+// plus a fallback value instead of rejecting. Runtimes carrying these pallets are
+// still moving targets: an entry can gain a key, change shape, or not exist yet on
+// a given network. Losing one field should grey out one cell, not blank the panel.
 
-import type { AhApi, ChainConn, PeopleApi } from "./papi";
+import type { AhApi, AhFeatures, ChainConn, PeopleApi, PeopleFeatures } from "./papi";
 import type {
   AhCollectionState,
   AhLive,
@@ -13,7 +18,22 @@ import type {
 } from "./domain";
 import { ringKeyStr } from "./domain";
 
-async function chainName(conn: ChainConn<unknown>): Promise<string> {
+/** Collects per-chain read failures so the caller can render them as warnings. */
+class Reads {
+  readonly warnings: string[] = [];
+
+  /** Run `fn`, falling back to `fallback` and recording a note if it throws. */
+  async get<T>(label: string, fallback: T, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (e) {
+      this.warnings.push(`${label}: ${(e as Error).message}`);
+      return fallback;
+    }
+  }
+}
+
+async function chainName(conn: ChainConn<unknown, unknown>): Promise<string> {
   try {
     return await conn.client._request<string>("system_chain", []);
   } catch {
@@ -21,9 +41,12 @@ async function chainName(conn: ChainConn<unknown>): Promise<string> {
   }
 }
 
-export async function fetchPeopleLive(conn: ChainConn<PeopleApi>): Promise<PeopleLive> {
+export async function fetchPeopleLive(
+  conn: ChainConn<PeopleApi, PeopleFeatures>,
+): Promise<PeopleLive> {
   const { api } = conn;
   const at = { at: "finalized" } as const;
+  const r = new Reads();
 
   const [
     name,
@@ -41,22 +64,38 @@ export async function fetchPeopleLive(conn: ChainConn<PeopleApi>): Promise<Peopl
     subscriberEntries,
     withBatchEntries,
     pageCountEntries,
+    subscribedEntries,
   ] = await Promise.all([
     chainName(conn),
     conn.client.getFinalizedBlock(),
-    api.query.Members.ActiveMembers.getEntries(at),
-    api.query.Members.CurrentRingIndex.getEntries(at),
-    api.query.Members.Root.getEntries(at),
-    api.query.Members.OnboardingSize.getEntries(at),
-    api.query.Members.RingKeysStatus.getEntries(at),
-    api.query.Members.RingsState.getEntries(at),
-    api.query.Members.OnboardingQueue.getEntries(at),
-    api.query.MembersNotifier.SealedBatchSequence.getValue(at),
-    api.query.MembersNotifier.PageState.getValue(at),
-    api.query.MembersNotifier.CurrentBatch.getValue(at),
-    api.query.MembersNotifier.Subscribers.getEntries(at),
-    api.query.MembersNotifier.SubscribersWithCurrentBatch.getEntries(at),
-    api.query.MembersNotifier.PageUpdatesCount.getEntries(at),
+    r.get("Members.ActiveMembers", [], () => api.query.Members.ActiveMembers.getEntries(at)),
+    r.get("Members.CurrentRingIndex", [], () => api.query.Members.CurrentRingIndex.getEntries(at)),
+    r.get("Members.Root", [], () => api.query.Members.Root.getEntries(at)),
+    r.get("Members.OnboardingSize", [], () => api.query.Members.OnboardingSize.getEntries(at)),
+    r.get("Members.RingKeysStatus", [], () => api.query.Members.RingKeysStatus.getEntries(at)),
+    r.get("Members.RingsState", [], () => api.query.Members.RingsState.getEntries(at)),
+    r.get("Members.OnboardingQueue", [], () => api.query.Members.OnboardingQueue.getEntries(at)),
+    r.get("MembersNotifier.SealedBatchSequence", 0n, () =>
+      api.query.MembersNotifier.SealedBatchSequence.getValue(at),
+    ),
+    r.get("MembersNotifier.PageState", null, () =>
+      api.query.MembersNotifier.PageState.getValue(at),
+    ),
+    r.get("MembersNotifier.CurrentBatch", undefined, () =>
+      api.query.MembersNotifier.CurrentBatch.getValue(at),
+    ),
+    r.get("MembersNotifier.Subscribers", [], () =>
+      api.query.MembersNotifier.Subscribers.getEntries(at),
+    ),
+    r.get("MembersNotifier.SubscribersWithCurrentBatch", [], () =>
+      api.query.MembersNotifier.SubscribersWithCurrentBatch.getEntries(at),
+    ),
+    r.get("MembersNotifier.PageUpdatesCount", [], () =>
+      api.query.MembersNotifier.PageUpdatesCount.getEntries(at),
+    ),
+    r.get("MembersNotifier.SubscribedCollections", [], () =>
+      api.query.MembersNotifier.SubscribedCollections.getEntries(at),
+    ),
   ]);
 
   const activeByCollection = new Map<string, number>();
@@ -120,9 +159,9 @@ export async function fetchPeopleLive(conn: ChainConn<PeopleApi>): Promise<Peopl
 
   const notifier: NotifierState = {
     sealedBatchSequence,
-    writePage: pageState.write_page,
-    sendPage: pageState.send_page,
-    lastUpdateBlock: pageState.last_update_block,
+    writePage: pageState?.write_page ?? 0,
+    sendPage: pageState?.send_page ?? 0,
+    lastUpdateBlock: pageState?.last_update_block ?? 0,
     currentBatch: currentBatch
       ? {
           sequence: currentBatch.sequence,
@@ -141,24 +180,52 @@ export async function fetchPeopleLive(conn: ChainConn<PeopleApi>): Promise<Peopl
       .sort((a, b) => a.page - b.page),
   };
 
-  return { chainName: name, finalized: head.number, totalActiveMembers, collections, rings, notifier };
+  return {
+    chainName: name,
+    finalized: head.number,
+    totalActiveMembers,
+    collections,
+    rings,
+    notifier,
+    subscribedCollections: subscribedEntries.map((e) => e.keyArgs[0].asHex()).sort(),
+    warnings: r.warnings,
+  };
 }
 
-export async function fetchAhLive(conn: ChainConn<AhApi>): Promise<AhLive> {
+export async function fetchAhLive(conn: ChainConn<AhApi, AhFeatures>): Promise<AhLive> {
   const { api } = conn;
   const at = { at: "finalized" } as const;
+  const r = new Reads();
 
-  const [name, head, subscription, processing, stateEntries, ringEntries] = await Promise.all([
+  const [name, head, subscription, processing, stateEntries, generation] = await Promise.all([
     chainName(conn),
     conn.client.getFinalizedBlock(),
-    api.query.MembersSubscriber.Subscription.getValue(at),
-    api.query.MembersSubscriber.ProcessingState.getValue(at),
-    api.query.MembersSubscriber.RingCollectionStates.getEntries(at),
-    api.query.MembersSubscriber.RingRoots.getEntries(at),
+    r.get("MembersSubscriber.Subscription", null, () =>
+      api.query.MembersSubscriber.Subscription.getValue(at),
+    ),
+    r.get("MembersSubscriber.ProcessingState", null, () =>
+      api.query.MembersSubscriber.ProcessingState.getValue(at),
+    ),
+    r.get("MembersSubscriber.RingCollectionStates", [], () =>
+      api.query.MembersSubscriber.RingCollectionStates.getEntries(at),
+    ),
+    r.get("MembersSubscriber.CurrentGeneration", null, () =>
+      api.query.MembersSubscriber.CurrentGeneration.getValue(at),
+    ),
   ]);
 
-  const subscriptionStr =
-    subscription.type === "Active"
+  // RingRoots is keyed [generation, collection, ringIndex]. Reading every generation
+  // would mix stale roots from before the last resubscription into the live view, so
+  // ask for just the current one.
+  const ringEntries = await r.get("MembersSubscriber.RingRoots", [], () =>
+    generation === null
+      ? api.query.MembersSubscriber.RingRoots.getEntries(at)
+      : api.query.MembersSubscriber.RingRoots.getEntries(generation, at),
+  );
+
+  const subscriptionStr = !subscription
+    ? "unknown"
+    : subscription.type === "Active"
       ? `Active (init seq ${subscription.value.initialized_at_sequence})`
       : subscription.type;
 
@@ -167,20 +234,23 @@ export async function fetchAhLive(conn: ChainConn<AhApi>): Promise<AhLive> {
       identifier: e.keyArgs[0].asHex(),
       ringCount: e.value.ring_count,
       nextRingIndex: e.value.next_ring_index,
+      nextScanIndex: e.value.next_scan_index ?? null,
       missingIndices: e.value.missing_indices.map(([index, attempts]) => ({ index, attempts })),
       deletedIndices: [...e.value.deleted_indices],
     }))
     .sort((a, b) => a.identifier.localeCompare(b.identifier));
 
+  // keyArgs are [generation, collection, ringIndex] — the generation is uniform here
+  // (we queried one) and is reported separately, so only the last two identify a ring.
   const rings: AhRing[] = ringEntries
     .map((e) => ({
-      identifier: e.keyArgs[0].asHex(),
-      ringIndex: e.keyArgs[1],
-      records: e.value.map((r) => ({
-        root: r.root.asHex(),
-        revision: r.revision,
-        sourceTimeS: r.source_time,
-        sourceSequence: r.source_sequence,
+      identifier: e.keyArgs[1].asHex(),
+      ringIndex: e.keyArgs[2],
+      records: e.value.map((rec) => ({
+        root: rec.root.asHex(),
+        revision: rec.revision,
+        sourceTimeS: rec.source_time,
+        sourceSequence: rec.source_sequence,
       })),
     }))
     .sort((a, b) =>
@@ -193,10 +263,12 @@ export async function fetchAhLive(conn: ChainConn<AhApi>): Promise<AhLive> {
     chainName: name,
     finalized: head.number,
     subscription: subscriptionStr,
+    generation,
+    warnings: r.warnings,
     processing: {
-      lastProcessedSequence: processing.last_processed_sequence,
-      lastBatchReceivedTimeS: processing.last_batch_received_time,
-      lastReplayRequestTimeS: processing.last_replay_request_time,
+      lastProcessedSequence: processing?.last_processed_sequence ?? 0n,
+      lastBatchReceivedTimeS: processing?.last_batch_received_time ?? 0n,
+      lastReplayRequestTimeS: processing?.last_replay_request_time ?? 0n,
     },
     collections,
     rings,
@@ -204,8 +276,8 @@ export async function fetchAhLive(conn: ChainConn<AhApi>): Promise<AhLive> {
 }
 
 export async function fetchLiveState(
-  people: ChainConn<PeopleApi>,
-  assetHub: ChainConn<AhApi>,
+  people: ChainConn<PeopleApi, PeopleFeatures>,
+  assetHub: ChainConn<AhApi, AhFeatures>,
 ): Promise<LiveState> {
   const [p, a] = await Promise.all([fetchPeopleLive(people), fetchAhLive(assetHub)]);
   return { people: p, assetHub: a, fetchedAt: Date.now() };
@@ -213,12 +285,19 @@ export async function fetchLiveState(
 
 /** Compare People's current ring revisions against AH's highest applied revision.
  *  Restricted to collections AH actually subscribes to — other People collections
- *  (e.g. coinage/recycler) are not meant to propagate and would only add noise. */
+ *  (e.g. coinage/recycler) are not meant to propagate and would only add noise.
+ *
+ *  The notifier's own `SubscribedCollections` is authoritative when present; the
+ *  set observed on AH is the fallback for runtimes that lack it. */
 export function computeInTransit(live: LiveState): InTransitRow[] {
-  const subscribedCollections = new Set<string>([
-    ...live.assetHub.collections.map((c) => c.identifier),
-    ...live.assetHub.rings.map((r) => r.identifier),
-  ]);
+  const subscribedCollections = new Set<string>(
+    live.people.subscribedCollections.length > 0
+      ? live.people.subscribedCollections
+      : [
+          ...live.assetHub.collections.map((c) => c.identifier),
+          ...live.assetHub.rings.map((r) => r.identifier),
+        ],
+  );
 
   const ahHighest = new Map<string, number>();
   for (const r of live.assetHub.rings) {
