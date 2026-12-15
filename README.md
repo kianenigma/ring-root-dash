@@ -8,9 +8,10 @@ the default network.
 
 It never signs or submits transactions — it only reads storage and events over RPC. Every
 figure names the storage item or event it comes from (hover for a plain-language
-explanation). Pages: **Overview** (default), **Trends**, **Coinage**, **Ring propagation**,
-**Propagation history** and **Setup checks** (plus a summit-only **Stats** page). The URL
-hash keeps the original page ids (`#live`, `#history`, `#setup`), so old links still work.
+explanation). Pages: **Overview** (default), **Trends**, **Coinage**, **Ring propagation**
+and **Propagation history** (plus a summit-only **Stats** page). The URL hash keeps the
+original page ids (`#live`, `#history`), so old links still work; a link to the retired
+`#setup` page opens the Overview.
 
 ## Overview page
 
@@ -192,34 +193,6 @@ state on replay, so cached facts stay correct even if subscriptions or membershi
   start extracting new data) drops and recreates the database automatically — no migrations.
   Any read/write error degrades to a cache miss and never breaks scanning.
 
-## Setup checks page
-
-Verifies the on-chain state written by individuality's
-[`scripts/initial-setup`](https://github.com/paritytech/individuality/tree/master/scripts/initial-setup)
-against the connected network — e.g. point it at the summit endpoints and see at a glance
-which setup steps have run and with what values. One snapshot is taken on connect (manual
-**Refresh** to re-read).
-
-- **Checklist** — one row per setup script (02 sudo proxy, 03 XTRNL asset/pool/rate/coinage,
-  04 USDT+USDC, 05 faucet funding, 06 PGAS + alias fee, 07 ZK chunks, 08 people collection,
-  09 onboarding sizes, 10 ring-root subscription, 11 design families, 12 attestation
-  invites/allowances/proxies, 13 DotNS dispatcher) with status — **ok** (present, matches
-  the scripted values), **partial** (present but differs), **missing**, or **n/a** (needs
-  the relay chain or per-network account addresses) — and the actual values found on chain.
-- **People / Asset Hub detail panels** — the full values behind each check: foreign assets
-  with metadata + supply, AssetRate conversion rates, ZK chunk pages, onboarding sizes,
-  notifier subscribers, the 38 PoI design families, invites, attestation allowances,
-  proxies; on AH: the four setup assets, AssetConversion pools, alias fee, DotNS dispatcher
-  + allowances.
-- **Games & airdrops** — the current game (phase + deadlines + participants), stored phase
-  durations + play deposit, scheduled games (`Game.GameSchedules`, with attached airdrop
-  prizes), every airdrop event (`Airdrop.Events`) with lifecycle status, timings and prize,
-  supported airdrop assets + funding, and the OCW action schedule.
-
-Expected values (asset ids, supplies, invite counts, …) are taken from
-`scripts/initial-setup/config-base.env` and surfaced as tooltips/comparisons; anything that
-differs is shown with the live value rather than hidden.
-
 ## Networks
 
 Three presets (editable in the UI; the last endpoints are saved to `localStorage`):
@@ -252,9 +225,7 @@ chain's own metadata picks the set (probing `Game` on People, `Psm` on Asset Hub
 also works for hand-entered endpoints.
 
 **Missing pallets degrade, they don't break.** Optional pallets are detected once per
-connection. A header chip names what this runtime lacks, the Setup checklist marks those
-rows `n/a` rather than "missing", and the Games & airdrops panel says which pallet it
-needs instead of rendering empty tables. Every live read is individually wrapped, so a
+connection, and a header chip names what this runtime lacks. Every live read is individually wrapped, so a
 storage entry that changed shape greys out one cell rather than blanking the panel.
 
 ### Ring root generations
@@ -285,6 +256,10 @@ pnpm papi:regen
 ```
 
 Built with [polkadot-api (PAPI)](https://papi.how) and Vite. Type-safe end to end.
+
+The interface typeface is [Archivo](https://github.com/Omnibus-Type/Archivo) (variable width
+and weight, Latin subset, ~90 KB), self-hosted from `src/fonts/` under the SIL Open Font
+License 1.1 (`src/fonts/OFL.txt`), so the static build makes no third-party requests.
 
 ## Deploy
 

@@ -8,8 +8,9 @@
 //     scanned only once the page is first opened;
 //   - "live" (Ring propagation): ring-root state on People and Asset Hub, live;
 //   - "history" (Propagation history): accurate full-block scan, auto-starts on connect;
-//   - "setup" (Setup checks): initial-setup verification, one snapshot per connect;
 //   - "stats": summit-only usage stats.
+//
+// A retired "#setup" link (the old Setup checks page) falls through to Overview.
 
 import "./styles.css";
 import {
@@ -55,8 +56,6 @@ import {
   resizeTimingChart,
 } from "./chart";
 import { historyCsv, type HistoryTable } from "./csv";
-import { fetchSetup, type SetupState } from "./setup";
-import { renderSetup } from "./setupui";
 import { renderAhLive, renderHistory, renderInTransit, renderPeopleLive } from "./ui";
 import { escapeHtml } from "./format";
 import { fetchOverviewExtras, type OverviewExtras } from "./overview";
@@ -101,9 +100,6 @@ interface AppState {
   historyAbort: AbortController | null;
   /** Whether history has been auto-started for the current connection. */
   historyAutoStarted: boolean;
-  setup: SetupState | null;
-  /** Guards against overlapping setup fetches (refresh spam). */
-  setupBusy: boolean;
   /** Summit usage stats (summit network only). */
   stats: StatsState | null;
   statsResult: StatsResult | null;
@@ -128,7 +124,7 @@ interface AppState {
   coinageEventsProgress: string | null;
   /** Guards the forward (new blocks) events scan. */
   coinageTailBusy: boolean;
-  page: "overview" | "trends" | "coinage" | "live" | "history" | "setup" | "stats";
+  page: "overview" | "trends" | "coinage" | "live" | "history" | "stats";
   /** Trends page (snapshot history); independent of the RPC connection. */
   trends: TrendsView;
   /** Overview hero growth (people joined) from the last 30 days of snapshots. */
@@ -151,8 +147,6 @@ const state: AppState = {
   ahBusy: false,
   historyAbort: null,
   historyAutoStarted: false,
-  setup: null,
-  setupBusy: false,
   stats: null,
   statsResult: null,
   statsBusy: false,
@@ -194,7 +188,6 @@ const PAGE_HEADS: Record<string, { title: string; lede: string }> = {
   coinage: { title: "Coinage", lede: "Anonymous cash on the People chain: instances, denominations, recyclers, unload tokens and recent events. Live." },
   live: { title: "Ring propagation", lede: "Ring roots on People and what Asset Hub has received, re-read on every finalized block, and what is still in transit." },
   history: { title: "Propagation history", lede: "Every block in the window, both chains: register → ring built (People) → received (Asset Hub), with timings." },
-  setup: { title: "Setup checks", lede: "Verifies the on-chain state written by the initial-setup scripts and shows the values in use. A snapshot per connect." },
   stats: { title: "Summit stats", lede: "Usage statistics accumulated from the summit start to the chain tip. Summit network only." },
 };
 
@@ -247,7 +240,6 @@ function shell(): string {
         <button class="tab" data-page="coinage" title="The Coinage pallet: anonymous coins, denominations, recyclers, unload tokens and recent events. Live.">Coinage</button>
         <button class="tab" data-page="live" title="Ring-root state on People and Asset Hub, read live on every finalized block, and what is still in transit between them.">Ring propagation</button>
         <button class="tab" data-page="history" title="Accurate full-block scan: register → ring built (People) → received on Asset Hub, with timings.">Propagation history</button>
-        <button class="tab" data-page="setup" title="Verify the initial-setup steps (assets, pools, chunks, collections, invites, games, airdrops) and show the live values used.">Setup checks</button>
         <button class="tab hidden" data-page="stats" id="stats-tab" title="Summit usage statistics, accumulated from the start of the summit (2026-06-18 09:00 CET) to the chain tip. Summit network only.">Stats</button>
       </nav>
       <div class="tabbar-status">
@@ -301,14 +293,6 @@ function shell(): string {
       </div>
       <div id="history-root"></div>
     </div>
-    <div id="setup-page" class="page hidden">
-      ${pageHead("setup")}
-      <div class="hist-toolbar">
-        <button id="refresh-setup" title="Re-read all setup-related storage from both chains. The Setup page is a snapshot (taken on connect), not a live subscription.">Refresh</button>
-        <span id="setup-meta" class="hist-load-label"></span>
-      </div>
-      <div id="setup-root"></div>
-    </div>
     <div id="stats-page" class="page hidden">
       ${pageHead("stats")}
       <div class="hist-toolbar">
@@ -323,8 +307,7 @@ function shell(): string {
       <p><b>Polkadot People</b> is a community dashboard: read-only, no transactions are ever signed or submitted. It is not an official Polkadot or Parity site.</p>
       <p>Overview, Coinage and Ring propagation subscribe to each chain's finalized-block stream. Propagation history scans every
       block in the window on both chains (accurate, not fast) and reconstructs: register (People) → ring
-      built (People) → received (Asset Hub). Trends read hourly snapshots published to the repository's <code>data</code> branch. Setup checks verify the on-chain state written by
-      individuality's scripts/initial-setup and show the values in use.</p>
+      built (People) → received (Asset Hub). Trends read hourly snapshots published to the repository's <code>data</code> branch.</p>
     </div>
   </footer>
   <div id="chart-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Propagation times, full screen">
@@ -409,14 +392,14 @@ function setProgress(p: Progress | null): void {
 /** The active tab, read from the URL hash (so a reload restores it). */
 function pageFromHash(): AppState["page"] {
   const h = location.hash.replace(/^#/, "");
-  if (h === "trends" || h === "coinage" || h === "live" || h === "history" || h === "setup") return h;
+  if (h === "trends" || h === "coinage" || h === "live" || h === "history") return h;
   if (h === "stats" && isSummit(state.endpoints)) return "stats";
   return "overview";
 }
 
 function setPage(page: AppState["page"]): void {
   state.page = page;
-  for (const pg of ["overview", "trends", "coinage", "live", "history", "setup", "stats"] as const)
+  for (const pg of ["overview", "trends", "coinage", "live", "history", "stats"] as const)
     document.querySelector(`#${pg}-page`)!.classList.toggle("hidden", pg !== page);
   for (const t of document.querySelectorAll<HTMLElement>(".tab"))
     t.classList.toggle("active", t.getAttribute("data-page") === page);
@@ -517,6 +500,10 @@ function liveStatus(): void {
   const p = state.people ? `People #${state.people.finalized}` : "People …";
   const a = state.assetHub ? `AH #${state.assetHub.finalized}` : "AH …";
   setStatus(`Live · ${p} · ${a} · ${new Date().toLocaleTimeString(undefined, { hour12: false })}`, "ok");
+  // One heartbeat on the status dot per update (restart the CSS animation).
+  const el = document.querySelector<HTMLDivElement>("#status")!;
+  void el.offsetWidth;
+  el.classList.add("beat");
   setLink("live");
 }
 
@@ -673,38 +660,6 @@ function downloadCsv(filename: string, content: string): void {
 
 function downloadJson(filename: string, obj: unknown): void {
   downloadBlob(filename, new Blob([JSON.stringify(obj)], { type: "application/json" }));
-}
-
-function renderSetupSection(): void {
-  if (searchFocusedIn("#setup-page")) return;
-  const el = document.querySelector("#setup-root")!;
-  el.innerHTML = state.setup ? renderSetup(state.setup) : "";
-  applyTables(el);
-  document.querySelector("#setup-meta")!.textContent = state.setup
-    ? `Snapshot ${new Date(state.setup.fetchedAt).toLocaleTimeString(undefined, { hour12: false })} · People #${state.setup.people.finalized} · AH #${state.setup.assetHub.finalized}`
-    : "";
-}
-
-async function doLoadSetup(): Promise<void> {
-  if (!state.conns) {
-    setStatus("Connect first.", "bad");
-    return;
-  }
-  if (state.setupBusy) return;
-  state.setupBusy = true;
-  const btn = document.querySelector<HTMLButtonElement>("#refresh-setup")!;
-  btn.disabled = true;
-  document.querySelector("#setup-meta")!.textContent = "Reading setup storage…";
-  try {
-    state.setup = await fetchSetup(state.conns);
-    renderSetupSection();
-  } catch (e) {
-    setStatus(`Setup read failed: ${(e as Error).message}`, "bad");
-    document.querySelector("#setup-meta")!.textContent = "";
-  } finally {
-    state.setupBusy = false;
-    btn.disabled = false;
-  }
 }
 
 // ---------- Summit Stats page ----------
@@ -1127,7 +1082,6 @@ async function doConnect(): Promise<void> {
   state.history = null;
   state.historyAcc = null;
   state.historyAutoStarted = false;
-  state.setup = null;
   state.overview = null;
   state.coinage = null;
   state.coinageLastMs = 0;
@@ -1149,7 +1103,6 @@ async function doConnect(): Promise<void> {
   document.querySelector("#coinage-root")!.innerHTML = "";
   document.querySelector("#coinage-events")!.innerHTML = "";
   renderHistorySection();
-  renderSetupSection();
   renderStatsSection();
   updateStatsTab();
 
@@ -1171,8 +1124,6 @@ async function doConnect(): Promise<void> {
       state.historyAutoStarted = true;
       void doLoadHistory(3_600_000);
     }
-    // One setup snapshot per connection; the Setup page has a manual refresh.
-    void doLoadSetup();
     // Summit only: auto-start the usage-stats scan (background, progressive).
     if (isSummit(state.endpoints) && !state.statsAutoStarted) {
       state.statsAutoStarted = true;
@@ -1316,7 +1267,6 @@ function wire(): void {
   for (const b of document.querySelectorAll<HTMLElement>(".load-history"))
     b.addEventListener("click", () => void doLoadHistory(Number(b.getAttribute("data-window"))));
   document.querySelector("#stop-history")!.addEventListener("click", () => state.historyAbort?.abort());
-  document.querySelector("#refresh-setup")!.addEventListener("click", () => void doLoadSetup());
   document.querySelector("#refresh-stats")!.addEventListener("click", () => {
     // True fresh reload: drop the on-disk stats cache so nothing is replayed, then
     // re-scan the whole window from chain. Keeps every chart in sync.
@@ -1510,6 +1460,8 @@ setTheme(state.theme);
 // Restore the active tab from the URL hash (default: live) so a reload keeps it.
 setPage(pageFromHash());
 void refreshCacheStat();
+// Chart.js measures and paints text once; redraw when the self-hosted font arrives.
+void document.fonts?.ready.then(() => redrawAllCharts());
 void doConnect();
 void loadGrowth();
 // Snapshots publish hourly; refresh the Overview growth (and an open Trends page) every 10 min.

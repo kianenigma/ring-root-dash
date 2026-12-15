@@ -57,19 +57,24 @@ const n = (x: number | bigint | null | undefined): string =>
 const PEOPLE_ID = Object.keys(KNOWN_IDENTIFIERS).find((k) => KNOWN_IDENTIFIERS[k] === "people") as string;
 const LITE_ID = Object.keys(KNOWN_IDENTIFIERS).find((k) => KNOWN_IDENTIFIERS[k] === "people-lite") as string;
 
+/** Storage paths are long unbroken strings: allow line breaks only after ".", "," and "_". */
+function breakable(path: string): string {
+  return escapeHtml(path).replace(/([.,_])/g, "$1<wbr>");
+}
+
 function figure(f: Figure): string {
-  const cls = f.status ? ` ${f.status}` : "";
   const tip = `${f.caption}${f.tip ? ` ${f.tip}` : ""}`;
+  // Status is always spelled out next to the value (colour is never the only cue).
   const statusWord = f.status === "ok" ? "OK" : f.status === "warn" ? "Attention" : f.status === "bad" ? "Problem" : "";
   return `<div class="metric-card ov-fig${f.status ? ` st-${f.status}` : ""}" title="${escapeHtml(tip)}">
     <div class="metric-head">
       <span class="k">${escapeHtml(f.label)}</span>
-      <span class="metric-chain chain-${f.chain === "People" ? "people" : f.chain === "Asset Hub" ? "ah" : "both"}">${escapeHtml(f.chain)}</span>
+      <span class="metric-chain chain-${f.chain === "People" ? "people" : f.chain === "Asset Hub" ? "ah" : "both"}">${escapeHtml(f.chain === "both" ? "Both chains" : f.chain)}</span>
     </div>
-    <div class="v">${statusWord ? `<span class="status-dot${cls}" role="img" aria-label="${statusWord}" title="${statusWord}"></span>` : ""}${escapeHtml(f.value)}</div>
+    <div class="v"><span>${escapeHtml(f.value)}</span>${statusWord ? `<span class="st-word ${f.status}"><span class="status-dot ${f.status}" aria-hidden="true"></span>${statusWord}</span>` : ""}</div>
     ${f.sub ? `<div class="ov-sub">${f.sub}</div>` : ""}
     <div class="ov-caption">${escapeHtml(f.caption)}</div>
-    <div class="metric-source mono" title="The exact on-chain source of this figure.">${escapeHtml(f.source)}</div>
+    <div class="metric-source mono" title="The exact on-chain source of this figure.">${breakable(f.source)}</div>
   </div>`;
 }
 
@@ -99,7 +104,7 @@ function delta(v: number | null, label: string): string {
   const cls = v > 0 ? "up" : v < 0 ? "down" : "flat";
   const icon = v > 0 ? "▲" : v < 0 ? "▼" : "•";
   const sign = v > 0 ? "+" : "";
-  return `<span class="delta ${cls}" title="Change in lite + full people over the last ${label}, from the hourly snapshots."><span aria-hidden="true">${icon}</span> <b>${sign}${n(v)}</b> <span class="delta-k">${label}</span></span>`;
+  return `<span class="delta ${cls}" title="Change in lite + full people over the last ${label}, from the hourly snapshots."><span class="tri" aria-hidden="true">${icon}</span><b>${sign}${n(v)}</b><span class="delta-k">in ${label}</span></span>`;
 }
 
 function hero(i: OverviewInput): string {
@@ -134,20 +139,23 @@ function hero(i: OverviewInput): string {
         </div>
       </div>`
     : "";
+  const days = g && g.points.length > 1 ? Math.max(1, Math.round((g.latestTs - g.points[0][0]) / 86_400_000)) : 0;
   const spark =
     g && g.points.length > 1
       ? `<div class="hero-spark" title="Lite + full people at each hourly snapshot over the last 30 days, or as far back as the snapshot store keeps (see Trends).">
-          <div class="spark-head"><span>Growth, last ${Math.max(1, Math.round((g.latestTs - g.points[0][0]) / 86_400_000))} days</span><a href="#trends" class="spark-link">Trends →</a></div>
-          ${sparklineSvg(g.points, { width: 280, height: 64, label: `People joined over the last ${Math.max(1, Math.round((g.latestTs - g.points[0][0]) / 86_400_000))} days, from ${n(g.points[0][1])} to ${n(g.latest)}` })}
-          <div class="spark-axis"><span>${escapeHtml(fmtDayUtc(g.points[0][0]))}</span><span>${escapeHtml(fmtDayUtc(g.latestTs))} · ${escapeHtml(n(g.latest))}</span></div>
+          <div class="spark-head"><span>Growth over the last ${days} days</span><a href="#trends" class="spark-link">Open Trends</a></div>
+          ${sparklineSvg(g.points, { width: 300, height: 72, label: `People joined over the last ${days} days, from ${n(g.points[0][1])} to ${n(g.latest)}` })}
+          <div class="spark-axis"><span>${escapeHtml(fmtDayUtc(g.points[0][0]))}: ${escapeHtml(n(g.points[0][1]))}</span><span>${escapeHtml(fmtDayUtc(g.latestTs))}: ${escapeHtml(n(g.latest))}</span></div>
         </div>`
       : "";
-  return `<section class="hero" >
+  return `<section class="hero">
+    <div class="hero-band" aria-hidden="true"></div>
+    <div class="hero-body">
     <div class="hero-main" title="${escapeHtml(tip)}">
-      <div class="eyebrow">People who have joined Polkadot People</div>
+      <h2 class="hero-label">People who have joined Polkadot People</h2>
       <div class="hero-row">
-        <div class="hero-num">${escapeHtml(value)}</div>
-        ${g ? `<div class="hero-deltas">${delta(g.delta24h, "24h")}${delta(g.delta7d, "7 days")}</div>` : ""}
+        <div class="hero-num${value === LOADING ? " loading" : ""}">${escapeHtml(value)}</div>
+        ${g ? `<div class="hero-deltas">${delta(g.delta24h, "24 hours")}${delta(g.delta7d, "7 days")}</div>` : ""}
       </div>
       ${split}
       <div class="hero-src">${
@@ -159,6 +167,7 @@ function hero(i: OverviewInput): string {
       }</div>
     </div>
     ${spark}
+    </div>
   </section>`;
 }
 

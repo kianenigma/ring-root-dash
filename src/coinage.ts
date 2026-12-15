@@ -19,7 +19,78 @@
 import { AccountId } from "polkadot-api";
 import type { AhApi, AhFeatures, ChainConn, PeopleApi, PeopleFeatures } from "./papi";
 import { countKeys, HashCache } from "./chainio";
-import { locView, plainDetail } from "./setup";
+import { shortHex } from "./format";
+
+// ---------- XCM location view ----------
+
+/** A display-oriented view of an XCM location (an asset id). */
+interface LocView {
+  /** Compact human string, e.g. "../Para(1000)/Pallet(50)/Index(7873)". */
+  display: string;
+}
+
+interface AnyEnum {
+  type: string;
+  value?: unknown;
+}
+
+interface RawLocation {
+  parents: number;
+  interior: AnyEnum;
+}
+
+function locView(loc: RawLocation): LocView {
+  const interior = loc.interior;
+  const junctions: AnyEnum[] =
+    interior.type === "Here"
+      ? []
+      : Array.isArray(interior.value)
+        ? (interior.value as AnyEnum[])
+        : [interior.value as AnyEnum];
+  const parts = junctions.map((j) => {
+    switch (j.type) {
+      case "Parachain":
+        return `Para(${j.value})`;
+      case "PalletInstance":
+        return `Pallet(${j.value})`;
+      case "GeneralIndex":
+        return `Index(${j.value})`;
+      case "AccountId32": {
+        const id = (j.value as { id?: { asHex?: () => string } })?.id;
+        return `Account(${shortHex(id?.asHex?.() ?? "0x?")})`;
+      }
+      case "AccountKey20": {
+        const key = (j.value as { key?: { asHex?: () => string } })?.key;
+        return `Account(${shortHex(key?.asHex?.() ?? "0x?")})`;
+      }
+      case "GlobalConsensus":
+        return `Consensus(${(j.value as AnyEnum)?.type ?? "?"})`;
+      default:
+        return j.type;
+    }
+  });
+  const display = `${"../".repeat(loc.parents)}${parts.length ? parts.join("/") : "Here"}`;
+  return { display };
+}
+
+/** Render nested enum/struct values generically, e.g. an instance creator or an event field. */
+function plainDetail(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "bigint" || typeof v === "number" || typeof v === "boolean") return String(v);
+  if (typeof v === "string") return v;
+  const maybe = v as { asHex?: () => string; type?: string; value?: unknown };
+  if (typeof maybe.asHex === "function") return shortHex(maybe.asHex());
+  if (typeof maybe.type === "string") {
+    const inner = plainDetail(maybe.value);
+    return inner ? `${maybe.type}(${inner})` : maybe.type;
+  }
+  if (Array.isArray(v)) return v.map(plainDetail).join(", ");
+  if (typeof v === "object")
+    return Object.entries(v as Record<string, unknown>)
+      .map(([k, val]) => `${k}=${plainDetail(val)}`)
+      .join(" ");
+  return String(v);
+}
 
 /** Collects per-read failures so the page can list them instead of going blank. */
 class Reads {

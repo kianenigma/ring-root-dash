@@ -7,7 +7,9 @@
 // (Chart.js bakes colours in at construction).
 //
 // Categorical slots (validated with the dataviz skill's validator, all-pairs, on the
-// panel surfaces): light #e6007a / #257de0 / #f2a600, dark #f0388e / #338ced / #d28e05.
+// panel surfaces #ffffff / #1b1722): light #e6007a / #257de0 / #f2a600, dark
+// #f0388e / #338ced / #d28e05. Light amber sits under 3:1 on white, so every chart
+// keeps its legend and data table (the relief rule).
 
 import { Chart, type ChartType, type Plugin, registerables, type TooltipModel } from "chart.js";
 import zoomPlugin from "chartjs-plugin-zoom";
