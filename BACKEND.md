@@ -2,8 +2,9 @@
 
 The dashboard is a static site: everything it shows comes from what the browser reads
 over RPC at the moment. To chart **recent trends** (people, ring rebuilds, propagation
-lag, Coinage supply), a scheduled GitHub Actions job takes an hourly **metrics
-snapshot** of Polkadot People + Asset Hub and stores it on an orphan `data` branch of
+lag, Coinage supply, Bulletin uploads), a scheduled GitHub Actions job takes an hourly
+**metrics snapshot** of Polkadot People + Asset Hub (and, optionally, the Bulletin
+chain) and stores it on an orphan `data` branch of
 this repository. The site downloads those files directly from
 `raw.githubusercontent.com`. There is no server, database, or paid service, and the
 default setup needs no secrets.
@@ -13,7 +14,7 @@ The store is deliberately small and does not grow:
 - **Rolling retention.** Only the last `SNAPSHOT_RETENTION_DAYS` days of hourly rows
   are kept (default **30**). Every run prunes older rows.
 - **Minimal rows.** A row holds only what the Trends page and the Overview sparkline
-  chart, plus block identity (about 460 bytes).
+  chart, plus block identity (about 460 bytes, plus about 100 for the Bulletin block).
 - **One commit.** The `data` branch is a single commit that every run replaces, so the
   git history does not accumulate either.
 - **Size cap.** A run fails instead of pushing if the store would exceed
@@ -24,7 +25,8 @@ The store is deliberately small and does not grow:
  ┌──────────────── GitHub Actions (hourly cron, :17) ───────────────┐
  │ scripts/snapshot.mjs                                             │
  │   ├─ wss://polkadot-people-rpc.polkadot.io      ┐ finalized      │
- │   └─ wss://polkadot-asset-hub-rpc.polkadot.io   ┘ heads, read-only│
+ │   ├─ wss://polkadot-asset-hub-rpc.polkadot.io   ┘ heads, read-only│
+ │   └─ wss://bulletin-rpc.polkadot.io   (optional; never fails a run)│
  │        → one validated row  ($RUNNER_TEMP/rows.ndjson)           │
  │ scripts/snapshot-publish.sh                                      │
  │   fetch tip → merge row, prune > N days → one orphan commit      │
@@ -195,6 +197,20 @@ reads, plus block identity for debugging:
 | `lag` | People → AH propagation for subscribed collections (as `computeInTransit` in `src/live.ts`): `seq` notifier seq − AH processed seq, `revs` Σ revisions behind | Propagation lag |
 | `coin` | Coinage. `inst[id]` = `{ sym, dec, coins, rec, coinVal, recVal, burnt }`: circulating coins (`CoinsByOwner`), coins held in recyclers (ring members − `RecyclersUnloadedCount`), their total values and `TotalValueOfDestroyedCoins`, all in **asset base units** (divide by `10^dec`). `holders` = coin-holding accounts | Coins, Value, Coin holders |
 | `ah.pgas` | `Pgas.ClaimedGasAliases` entries | PGAS claims |
+| `bul` | **Optional**: Bulletin chain at its finalized block. `n` block, `spec` runtime, `perm` = `DataRenewal.PermanentStorageUsed` (bytes), `up` = the last two complete upload buckets `[{ k, i, b, p? }]` (see below). Absent when Bulletin was unreachable, disabled, or its read failed. | Data uploaded to Bulletin per day, Items per day, Permanent storage; Overview "uploaded in last 24h"; Bulletin page "Uploads over time" |
+
+**Bulletin upload buckets.** Bulletin's per-block `TransactionStorage.Transactions`
+map grows with use, so the collector never enumerates it. Instead, block numbers are
+cut into fixed **600-block buckets** (bucket `k` = blocks `600k … 600k+599`, about one
+hour). Each row reads the last two *complete* buckets at its Bulletin block with
+point lookups only: 1,200 keys in 24 batched `state_queryStorageAt` requests of 50 keys,
+sent one after another, summing `i` items and `b` bytes (`size` of each
+`TransactionInfo`). A bucket stops at 6,000 items and is then marked `p: 1` (partial).
+Readers dedupe buckets by `k` across rows and sum them, so the totals over a day are
+exact as long as no two consecutive runs are more than about one hour late, and a
+missed bucket shows as a gap, not a zero. The cost does not depend on how much data the
+chain stores. Measured per run (steady state, metadata cached): mainnet 24 requests /
+143 KB in, paseo-next (≈22 GB stored) 28 requests / 170 KB in.
 
 Collection labels: `people` and `people-lite` are the well-known identifiers. Other
 collections use their ASCII identifier, or a hex prefix if it isn't printable. Coinage
@@ -210,7 +226,9 @@ clear debugging value; the collector no longer reads that storage): block hashes
 totals), `unit`, `mode`; `coin.locked/archives/paidTkn`; `ah.alias`. The average row
 went from about 1,290 bytes (last 30 days of v1) to about 460.
 
-**Versioning rules.** Adding a field keeps `v`; consumers must treat every field
+**Versioning rules.** Adding a field keeps `v` (as `bul` did: old rows simply lack
+it, and a malformed `bul` is dropped by `validateRow`/`normalizeRow` without dropping
+the row); consumers must treat every field
 except `v/ts/src/p/a/col` as optional. Renaming a field or changing its meaning bumps
 `v`, with an upgrade step in both `upgradeRow()` (`scripts/snapshot-store.mjs`, which
 rewrites stored rows on the next ingest) and `normalizeRow()` (`src/snapshots.ts`, for
@@ -236,6 +254,10 @@ endpoint fails fast.
   so no partial row is ever written. The publish step then finds no rows and pushes
   nothing, and the run shows as failed. "Entry not found in this runtime" is the
   only error that is *not* a failure: the field is omitted instead.
+- **Bulletin**: optional. If the endpoint is unreachable (30 s connect timeout), has an
+  unexpected genesis, or a read fails or exceeds 90 s, the row is written **without**
+  `bul` and the run still succeeds. `--bulletin-ws none` (or
+  `SNAPSHOT_BULLETIN_WS=none`) disables it.
 - **Validation**: every row is checked (`validateRow`: version, plausible timestamp,
   both block numbers, AH timestamp, `col`) before it can be stored.
 - **Size cap**: see `SNAPSHOT_MAX_BYTES` above. The run fails and nothing is pushed.
@@ -275,8 +297,9 @@ endpoint fails fast.
 5. Optional repository **variables** (*Settings → Secrets and variables → Actions →
    Variables*): `SNAPSHOT_RETENTION_DAYS` (days kept, default 30),
    `SNAPSHOT_MAX_BYTES` (size cap, default 5242880), `SNAPSHOTS_BASE_URL` (the site
-   reads from there instead), `SNAPSHOT_PEOPLE_WS` / `SNAPSHOT_AH_WS` (other RPC
-   endpoints; they must be **archive** nodes for backfill).
+   reads from there instead), `SNAPSHOT_PEOPLE_WS` / `SNAPSHOT_AH_WS` /
+   `SNAPSHOT_BULLETIN_WS` (other RPC endpoints; they must be **archive** nodes for
+   backfill; `SNAPSHOT_BULLETIN_WS=none` turns the Bulletin block off).
 
 **Private repository caveat:** raw.githubusercontent.com needs a token for private
 repos, so the browser cannot read the branch. Use the bucket mirror (below) and set
@@ -332,7 +355,8 @@ R2 has 10 GB storage, 1M writes and 10M reads per month, and no egress fees. B2 
   commits until GitHub garbage-collects them (see above). raw.githubusercontent.com
   has no documented quota, but per-IP rate limiting exists. A chart session makes 2–3
   requests (index + 1–2 partitions).
-- **RPC**: about 25 storage queries per live run against the public Parity endpoints.
+- **RPC**: about 25 storage queries per live run against the public Parity endpoints,
+  plus about 28 small requests to Bulletin (bounded, see *Bulletin upload buckets*).
 
 ## Running locally
 
@@ -360,7 +384,9 @@ node scripts/snapshot.mjs --rebuild --out /tmp/store --retention-days 7 --max-by
 node scripts/snapshot.mjs --rebuild --out /tmp/store --report-dir /tmp/report
 
 # Other endpoints:
-node scripts/snapshot.mjs --people-ws wss://… --ah-ws wss://…
+node scripts/snapshot.mjs --people-ws wss://… --ah-ws wss://… --bulletin-ws wss://…
+node scripts/snapshot.mjs --bulletin-ws none          # rows without the Bulletin block
+SNAPSHOT_BUL_METER=1 node scripts/snapshot.mjs        # log Bulletin requests/bytes per row
 ```
 
 Backfill samples aligned times (multiples of the step, UTC). For each one, it finds

@@ -29,7 +29,9 @@
 //   --report-dir <dir>   write README.md (data-branch page), summary.md (job summary) and
 //                        message.txt (commit message) describing the store after the write
 //
-// Endpoints: --people-ws / --ah-ws, or env SNAPSHOT_PEOPLE_WS / SNAPSHOT_AH_WS.
+// Endpoints: --people-ws / --ah-ws / --bulletin-ws, or env SNAPSHOT_PEOPLE_WS / SNAPSHOT_AH_WS /
+// SNAPSHOT_BULLETIN_WS. Bulletin is optional ("none" disables it); if it is unreachable or a
+// read fails, rows are written without their `bul` block instead of failing.
 // Exit code is non-zero on any failure; a failed live run writes nothing.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -59,6 +61,7 @@ const { values: args } = parseArgs({
     "flush-every": { type: "string", default: "24" },
     "people-ws": { type: "string" },
     "ah-ws": { type: "string" },
+    "bulletin-ws": { type: "string" },
     timeout: { type: "string" },
     quiet: { type: "boolean", default: false },
     "retention-days": { type: "string" },
@@ -157,6 +160,7 @@ async function open() {
   return openChains({
     peopleWs: args["people-ws"] || process.env.SNAPSHOT_PEOPLE_WS || undefined,
     ahWs: args["ah-ws"] || process.env.SNAPSHOT_AH_WS || undefined,
+    bulletinWs: args["bulletin-ws"] ?? (process.env.SNAPSHOT_BULLETIN_WS || undefined),
   });
 }
 
@@ -196,6 +200,8 @@ async function runBackfill() {
     const [pHead, aHead] = await Promise.all([finalizedOf(chains.people), finalizedOf(chains.ah)]);
     const locP = makeBlockLocator(chains.people, pHead);
     const locA = makeBlockLocator(chains.ah, aHead);
+    const bHead = chains.bulletin ? await finalizedOf(chains.bulletin).catch(() => null) : null;
+    const locB = bHead ? makeBlockLocator(chains.bulletin, bHead) : null;
     let from = await resolveTime(args.from, chains);
     const headTs = Math.min((await locP(Date.now() + 3600e3)).ts, (await locA(Date.now() + 3600e3)).ts);
     const to = Math.min(args.to ? await resolveTime(args.to, chains) : headTs, headTs);
@@ -248,8 +254,8 @@ async function runBackfill() {
     const worker = async () => {
       while (next < targets.length) {
         const t = targets[next++];
-        const [people, ah] = await Promise.all([locP(t), locA(t)]);
-        const row = validateRow(await collectRow(chains, { people, ah }, "b"));
+        const [people, ah, bulletin] = await Promise.all([locP(t), locA(t), locB ? locB(t).catch(() => undefined) : undefined]);
+        const row = validateRow(await collectRow(chains, { people, ah, bulletin }, "b"));
         pending.push(row);
         done++;
         if (pending.length >= flushEvery) flush();

@@ -8,6 +8,7 @@
 //     scanned only once the page is first opened;
 //   - "live" (Ring propagation): ring-root state on People and Asset Hub, live;
 //   - "history" (Propagation history): accurate full-block scan, auto-starts on connect;
+//   - "bulletin": the Bulletin chain (file store), over its own optional connection;
 //   - "stats": summit-only usage stats.
 //
 // A retired "#setup" link (the old Setup checks page) falls through to Overview.
@@ -21,6 +22,7 @@ import {
   loadTheme,
   papiConsoleUrl,
   PRESETS,
+  presetFor,
   saveEndpoints,
   saveTheme,
   type ThemePref,
@@ -69,6 +71,27 @@ import {
   scanCoinageEvents,
 } from "./coinage";
 import { renderCoinage, renderCoinageEvents } from "./coinageui";
+import {
+  type BulletinChain,
+  type BulletinConn,
+  type BulletinFile,
+  type BulletinLink,
+  connectBulletin,
+  EVENTS_WINDOW_BLOCKS,
+  type EventsWindow,
+  fetchBulletinChain,
+  lookupAccount,
+  lookupCid,
+  mergeWindows,
+  peek,
+  RECENT_WINDOW_BLOCKS,
+  type RecentWindow,
+  scanAuthEvents,
+  scanRecentUploads,
+} from "./bulletin";
+import { type BulletinView, peekKey, type PeekState, renderBulletin } from "./bulletinui";
+import { bulletinBuckets } from "./trends";
+import type { SnapshotRow } from "./snapshots";
 import { fetchSnapshotIndex, fetchSnapshotsDetailed, SnapshotsUnavailableError } from "./snapshots";
 import { buildTrends, type GrowthSummary, growthSummary, type RangeKey, rangesFor } from "./trends";
 import {
@@ -83,6 +106,50 @@ import {
 
 interface Sub {
   unsubscribe: () => void;
+}
+
+interface BulletinState {
+  link: BulletinLink;
+  chain: BulletinChain | null;
+  chainBusy: boolean;
+  chainLastMs: number;
+  recent: RecentWindow | null;
+  recentProgress: string | null;
+  recentError: string | null;
+  recentStarted: boolean;
+  recentAbort: AbortController | null;
+  events: EventsWindow | null;
+  eventsProgress: string | null;
+  eventsAbort: AbortController | null;
+  cidLookup: BulletinView["cidLookup"];
+  accountLookup: BulletinView["accountLookup"];
+  peeks: Map<string, PeekState>;
+  peopleParaId: number | null;
+  peopleLtsPeriodS: number | null;
+  sub: Sub | null;
+}
+
+function freshBulletin(link: BulletinLink): BulletinState {
+  return {
+    link,
+    chain: null,
+    chainBusy: false,
+    chainLastMs: 0,
+    recent: null,
+    recentProgress: null,
+    recentError: null,
+    recentStarted: false,
+    recentAbort: null,
+    events: null,
+    eventsProgress: null,
+    eventsAbort: null,
+    cidLookup: { input: "", busy: false, result: null },
+    accountLookup: { input: "", busy: false, result: null },
+    peeks: new Map(),
+    peopleParaId: null,
+    peopleLtsPeriodS: null,
+    sub: null,
+  };
 }
 
 interface AppState {
@@ -124,7 +191,11 @@ interface AppState {
   coinageEventsProgress: string | null;
   /** Guards the forward (new blocks) events scan. */
   coinageTailBusy: boolean;
-  page: "overview" | "trends" | "coinage" | "live" | "history" | "stats";
+  page: "overview" | "trends" | "coinage" | "bulletin" | "live" | "history" | "stats";
+  /** Bulletin chain: a separate, optional connection that never blocks the others. */
+  bul: BulletinState;
+  /** Last 30 days of snapshot rows (Overview growth + Bulletin upload totals). */
+  snapRows: SnapshotRow[] | null;
   /** Trends page (snapshot history); independent of the RPC connection. */
   trends: TrendsView;
   /** Overview hero growth (people joined) from the last 30 days of snapshots. */
@@ -164,6 +235,8 @@ const state: AppState = {
   coinageEventsProgress: null,
   coinageTailBusy: false,
   page: "overview",
+  bul: freshBulletin({ status: "off" }),
+  snapRows: null,
   trends: { range: "all", ranges: rangesFor(30), status: "idle", result: null, model: null, error: null, nowMs: Date.now(), repo: null },
   growth: null,
   tableUi: new Map(),
@@ -229,6 +302,7 @@ function shell(): string {
       <label class="ep ep-people" title="People chain RPC (members pallet + members-notifier). Rings are built here."><span class="ep-name"><i></i>People chain RPC</span><input id="ep-people" value="${escapeHtml(state.endpoints.people)}" placeholder="wss://…" spellcheck="false" /></label>
       <span class="ep-arrow" aria-hidden="true" title="Ring roots built on People are notified to Asset Hub over XCM.">ring roots →</span>
       <label class="ep ep-ah" title="Asset Hub chain RPC (members-subscriber). Ring roots are received here."><span class="ep-name"><i></i>Asset Hub RPC</span><input id="ep-ah" value="${escapeHtml(state.endpoints.assetHub)}" placeholder="wss://…" spellcheck="false" /></label>
+      <label class="ep ep-bulletin" title="Bulletin chain RPC (optional). Feeds only the Bulletin page and its Overview tiles; leave empty to skip. If it is unreachable, the other pages are unaffected."><span class="ep-name"><i></i>Bulletin RPC <small>optional</small></span><input id="ep-bulletin" value="${escapeHtml(state.endpoints.bulletin ?? "")}" placeholder="wss://… (empty = off)" spellcheck="false" /></label>
       <button id="connect" title="Connect to both endpoints and start live subscriptions. Pages then update on every finalized block — no manual refresh.">Connect</button>
     </div>
   </header>
@@ -238,6 +312,7 @@ function shell(): string {
         <button class="tab active" data-page="overview" title="How many people have joined, and the health of the People chain and Asset Hub at a glance. Live.">Overview</button>
         <button class="tab" data-page="trends" title="Recent history (a rolling window, default 30 days) from hourly snapshots: people joined, rings, propagation lag, Coinage, PGAS.">Trends</button>
         <button class="tab" data-page="coinage" title="The Coinage pallet: anonymous coins, denominations, recyclers, unload tokens and recent events. Live.">Coinage</button>
+        <button class="tab" data-page="bulletin" title="The Bulletin chain, Polkadot's file-storage chain: settings, recent uploads, lookups and where storage allowances come from. Separate, optional connection.">Bulletin</button>
         <button class="tab" data-page="live" title="Ring-root state on People and Asset Hub, read live on every finalized block, and what is still in transit between them.">Ring propagation</button>
         <button class="tab" data-page="history" title="Accurate full-block scan: register → ring built (People) → received on Asset Hub, with timings.">Propagation history</button>
         <button class="tab hidden" data-page="stats" id="stats-tab" title="Summit usage statistics, accumulated from the start of the summit (2026-06-18 09:00 CET) to the chain tip. Summit network only.">Stats</button>
@@ -259,6 +334,9 @@ function shell(): string {
       ${pageHead("coinage")}
       <div id="coinage-root"></div>
       <div id="coinage-events"></div>
+    </div>
+    <div id="bulletin-page" class="page hidden">
+      <div id="bulletin-root"></div>
     </div>
     <div id="live-page" class="page hidden">
       ${pageHead("live")}
@@ -392,14 +470,14 @@ function setProgress(p: Progress | null): void {
 /** The active tab, read from the URL hash (so a reload restores it). */
 function pageFromHash(): AppState["page"] {
   const h = location.hash.replace(/^#/, "");
-  if (h === "trends" || h === "coinage" || h === "live" || h === "history") return h;
+  if (h === "trends" || h === "coinage" || h === "bulletin" || h === "live" || h === "history") return h;
   if (h === "stats" && isSummit(state.endpoints)) return "stats";
   return "overview";
 }
 
 function setPage(page: AppState["page"]): void {
   state.page = page;
-  for (const pg of ["overview", "trends", "coinage", "live", "history", "stats"] as const)
+  for (const pg of ["overview", "trends", "coinage", "bulletin", "live", "history", "stats"] as const)
     document.querySelector(`#${pg}-page`)!.classList.toggle("hidden", pg !== page);
   for (const t of document.querySelectorAll<HTMLElement>(".tab"))
     t.classList.toggle("active", t.getAttribute("data-page") === page);
@@ -417,6 +495,10 @@ function setPage(page: AppState["page"]): void {
   if (page === "coinage") {
     renderCoinageSection();
     startCoinageEvents();
+  }
+  if (page === "bulletin") {
+    renderBulletinSection();
+    startBulletinRecent();
   }
 }
 
@@ -598,11 +680,13 @@ async function loadTrends(range: RangeKey): Promise<void> {
 async function loadGrowth(): Promise<void> {
   try {
     const rows = (await fetchSnapshotsDetailed({ ...snapshotBase(), from: Date.now() - 30 * 86_400_000 })).rows;
+    state.snapRows = rows;
     state.growth = growthSummary(rows);
   } catch {
     state.growth = null;
   }
   renderOverviewSection();
+  renderBulletinSection();
 }
 
 /** Open the full-screen chart modal with a snapshot of the current history. */
@@ -783,6 +867,7 @@ function renderOverviewSection(): void {
     coinage: state.coinage,
     history: state.history,
     growth: state.growth,
+    bulletin: state.bul.link.status === "ready" ? { chain: state.bul.chain, buckets: bulletinSnapBuckets() } : null,
     nowMs: Date.now(),
   });
   applyTables(el);
@@ -1056,12 +1141,16 @@ function startLiveSubscriptions(conns: Connections): void {
 async function doConnect(): Promise<void> {
   const people = document.querySelector<HTMLInputElement>("#ep-people")!.value.trim();
   const assetHub = document.querySelector<HTMLInputElement>("#ep-ah")!.value.trim();
+  const bulletin = document.querySelector<HTMLInputElement>("#ep-bulletin")!.value.trim();
   if (!people || !assetHub) {
     setStatus("Both endpoints are required.", "bad");
     return;
   }
-  state.endpoints = { people, assetHub };
+  state.endpoints = { people, assetHub, bulletin };
   saveEndpoints(state.endpoints);
+  // The Bulletin connection is independent: it is not awaited, and its failure only
+  // changes the Bulletin page (and hides the Overview's Bulletin tiles).
+  void doConnectBulletin(bulletin);
 
   teardownSubs();
   if (state.conns) {
@@ -1113,6 +1202,7 @@ async function doConnect(): Promise<void> {
     const conns = await connect(state.endpoints);
     state.conns = conns;
     setRuntimeChip(conns);
+    void readPeopleBulletinInfo(conns);
     startLiveSubscriptions(conns);
     // Opened straight onto the Coinage page (e.g. a reload on #coinage): start its scan.
     if (state.page === "coinage") {
@@ -1256,6 +1346,241 @@ async function doLoadHistory(windowMs: number): Promise<void> {
   }
 }
 
+// ---------- Bulletin page ----------
+
+/** Snapshot upload buckets, only when they describe the connected Bulletin chain: the
+ *  collector reads Polkadot mainnet, so they are shown on the polkadot preset only. */
+function bulletinSnapBuckets() {
+  const conn = state.bul.link.status === "ready" ? state.bul.link.conn : null;
+  if (!conn || conn.known?.network !== "polkadot" || presetFor(state.endpoints)?.name !== "polkadot" || !state.snapRows) return null;
+  const b = bulletinBuckets(state.snapRows);
+  return b.length ? b : null;
+}
+
+function bulletinConn(): BulletinConn | null {
+  return state.bul.link.status === "ready" ? state.bul.link.conn : null;
+}
+
+function renderBulletinSection(): void {
+  if (state.page !== "bulletin") return;
+  const root = document.querySelector<HTMLElement>("#bulletin-root")!;
+  // Don't wipe a lookup field or a table filter mid-typing.
+  const active = document.activeElement;
+  if (active instanceof HTMLInputElement && root.contains(active)) return;
+  const b = state.bul;
+  root.innerHTML = renderBulletin({
+    link: b.link,
+    chain: b.chain,
+    recent: b.recent,
+    recentProgress: b.recentProgress,
+    recentError: b.recentError,
+    events: b.events,
+    eventsProgress: b.eventsProgress,
+    cidLookup: b.cidLookup,
+    accountLookup: b.accountLookup,
+    peeks: b.peeks,
+    buckets: bulletinSnapBuckets(),
+    peopleParaId: b.peopleParaId,
+    peopleLtsPeriodS: b.peopleLtsPeriodS,
+    meter: bulletinConn()?.meter ?? null,
+    nowMs: Date.now(),
+  });
+  applyTables(root);
+}
+
+/** People-side facts the Bulletin page uses: People's para id (to recognise its XCM)
+ *  and the long-term-storage period. Two single reads; absent entries are fine. */
+async function readPeopleBulletinInfo(conns: Connections): Promise<void> {
+  const unsafe = conns.people.client.getUnsafeApi() as unknown as {
+    constants: { Resources?: { LongTermStoragePeriodDuration?: () => Promise<bigint | number> } };
+  };
+  const [para, lts] = await Promise.all([
+    conns.people.api.query.ParachainInfo.ParachainId.getValue({ at: "finalized" }).catch(() => null),
+    (unsafe.constants.Resources?.LongTermStoragePeriodDuration?.() ?? Promise.resolve(null)).catch(() => null),
+  ]);
+  if (state.conns !== conns) return;
+  state.bul.peopleParaId = para;
+  state.bul.peopleLtsPeriodS = lts === null ? null : Number(lts);
+  renderBulletinSection();
+}
+
+function teardownBulletin(): void {
+  const b = state.bul;
+  b.sub?.unsubscribe();
+  b.recentAbort?.abort();
+  b.eventsAbort?.abort();
+  if (b.link.status === "ready") b.link.conn.client.destroy();
+}
+
+let bulletinSeq = 0;
+async function doConnectBulletin(url: string): Promise<void> {
+  const seq = ++bulletinSeq;
+  const keep = { peopleParaId: state.bul.peopleParaId, peopleLtsPeriodS: state.bul.peopleLtsPeriodS };
+  teardownBulletin();
+  state.bul = { ...freshBulletin(url ? { status: "connecting", url } : { status: "off" }), ...keep };
+  renderBulletinSection();
+  renderOverviewSection();
+  if (!url) return;
+  try {
+    const conn = await connectBulletin(url);
+    if (seq !== bulletinSeq) {
+      conn.client.destroy();
+      return;
+    }
+    state.bul.link = { status: "ready", conn };
+    state.bul.sub = conn.client.finalizedBlock$.subscribe({
+      next: () => refreshBulletinChain(conn),
+      error: (e) => {
+        if (seq !== bulletinSeq) return;
+        state.bul.link = { status: "unavailable", url, reason: `subscription failed: ${(e as Error).message}` };
+        renderBulletinSection();
+        renderOverviewSection();
+      },
+    });
+    refreshBulletinChain(conn);
+    if (state.page === "bulletin") startBulletinRecent();
+  } catch (e) {
+    if (seq !== bulletinSeq) return;
+    state.bul.link = { status: "unavailable", url, reason: (e as Error).message };
+  }
+  renderBulletinSection();
+  renderOverviewSection();
+}
+
+/** Chain card: every finalized block while the Bulletin page or the Overview is open,
+ *  otherwise at most once a minute. */
+function refreshBulletinChain(conn: BulletinConn): void {
+  const b = state.bul;
+  const visible = state.page === "bulletin" || state.page === "overview";
+  if (b.chainBusy || (!visible && Date.now() - b.chainLastMs < 60_000)) return;
+  b.chainBusy = true;
+  fetchBulletinChain(conn)
+    .then((c) => {
+      if (bulletinConn() !== conn) return;
+      b.chain = c;
+      b.chainLastMs = Date.now();
+      renderBulletinSection();
+      renderOverviewSection();
+    })
+    .catch(() => {
+      // Transient; the next block retries. A dead socket surfaces through the subscription.
+    })
+    .finally(() => {
+      b.chainBusy = false;
+    });
+}
+
+function startBulletinRecent(): void {
+  if (!bulletinConn() || state.bul.recentStarted) return;
+  state.bul.recentStarted = true;
+  void loadBulletinRecent("newest");
+}
+
+/** Read RECENT_WINDOW_BLOCKS blocks: the newest ones, or the ones below the window. */
+async function loadBulletinRecent(which: "newest" | "older"): Promise<void> {
+  const conn = bulletinConn();
+  const b = state.bul;
+  if (!conn || b.recentAbort) return;
+  const abort = new AbortController();
+  b.recentAbort = abort;
+  b.recentError = null;
+  b.recentProgress = "Reading blocks…";
+  renderBulletinSection();
+  try {
+    const fin = await conn.client.getFinalizedBlock();
+    const top = which === "older" && b.recent ? b.recent.fromBlock - 1 : fin.number;
+    const w = await scanRecentUploads(conn, fin.hash, fin.number, top, RECENT_WINDOW_BLOCKS, (d, t) => {
+      b.recentProgress = `Reading blocks… ${d}/${t}`;
+      const el = document.querySelector("#bulletin-root .bul-block .progress");
+      if (el) el.textContent = b.recentProgress;
+    }, abort.signal);
+    if (bulletinConn() !== conn) return;
+    b.recent = which === "older" && b.recent ? mergeWindows(b.recent, w) : w;
+    if (which === "newest") b.peeks.clear();
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") b.recentError = (e as Error).message;
+  } finally {
+    if (state.bul === b) {
+      b.recentAbort = null;
+      b.recentProgress = null;
+      renderBulletinSection();
+    }
+  }
+}
+
+async function scanBulletinEvents(): Promise<void> {
+  const conn = bulletinConn();
+  const b = state.bul;
+  if (!conn || b.eventsAbort) return;
+  const abort = new AbortController();
+  b.eventsAbort = abort;
+  b.eventsProgress = "Reading events…";
+  renderBulletinSection();
+  try {
+    const top = b.events ? b.events.fromBlock - 1 : (await conn.client.getFinalizedBlock()).number;
+    const w = await scanAuthEvents(conn, top, EVENTS_WINDOW_BLOCKS, b.peopleParaId, (d, t) => {
+      b.eventsProgress = `Reading events… ${d}/${t} blocks`;
+      const el = document.querySelectorAll("#bulletin-root .progress");
+      el[el.length - 1] && (el[el.length - 1].textContent = b.eventsProgress);
+    }, abort.signal);
+    if (bulletinConn() !== conn) return;
+    b.events = b.events
+      ? { fromBlock: w.fromBlock, toBlock: b.events.toBlock, events: [...b.events.events, ...w.events], failed: [...b.events.failed, ...w.failed] }
+      : w;
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") setStatus(`Bulletin events scan failed: ${(e as Error).message}`, "bad");
+  } finally {
+    if (state.bul === b) {
+      b.eventsAbort = null;
+      b.eventsProgress = null;
+      renderBulletinSection();
+    }
+  }
+}
+
+function findBulletinFile(key: string): BulletinFile | null {
+  const b = state.bul;
+  const r = b.cidLookup.result;
+  if (r && "file" in r && peekKey(r.file) === key) return r.file;
+  return b.recent?.files.find((f) => peekKey(f) === key) ?? null;
+}
+
+async function doPeek(key: string): Promise<void> {
+  const conn = bulletinConn();
+  const f = findBulletinFile(key);
+  const b = state.bul;
+  if (!conn || !f || b.peeks.get(key)?.state === "loading") return;
+  b.peeks.set(key, { state: "loading" });
+  renderBulletinSection();
+  try {
+    b.peeks.set(key, { state: "done", result: await peek(conn, f) });
+  } catch (e) {
+    b.peeks.set(key, { state: "error", error: (e as Error).message });
+  }
+  renderBulletinSection();
+}
+
+async function doBulletinLookup(kind: "cid" | "account", input: string): Promise<void> {
+  const conn = bulletinConn();
+  const b = state.bul;
+  if (!conn) return;
+  const slot = kind === "cid" ? b.cidLookup : b.accountLookup;
+  slot.input = input;
+  slot.busy = true;
+  slot.result = null;
+  (document.activeElement as HTMLElement | null)?.blur();
+  renderBulletinSection();
+  try {
+    if (kind === "cid") b.cidLookup.result = await lookupCid(conn, input);
+    else b.accountLookup.result = await lookupAccount(conn, input, b.chain?.authorizationPeriod ?? null, b.peopleParaId);
+  } catch (e) {
+    slot.result = { error: (e as Error).message };
+  } finally {
+    slot.busy = false;
+    renderBulletinSection();
+  }
+}
+
 function wire(): void {
   document.querySelector("#connect")!.addEventListener("click", () => void doConnect());
   for (const b of document.querySelectorAll<HTMLElement>(".theme-opt"))
@@ -1324,6 +1649,7 @@ function wire(): void {
     if (preset) {
       document.querySelector<HTMLInputElement>("#ep-people")!.value = preset.people;
       document.querySelector<HTMLInputElement>("#ep-ah")!.value = preset.assetHub;
+      document.querySelector<HTMLInputElement>("#ep-bulletin")!.value = preset.bulletin ?? "";
     }
   });
 
@@ -1410,6 +1736,43 @@ function wire(): void {
     if (t.closest("#coinage-stop")) state.coinageEventsAbort?.abort();
   });
 
+  // Bulletin page controls (re-rendered with the page → delegated).
+  app.addEventListener("click", (ev) => {
+    const t = ev.target as HTMLElement;
+    const pk = t.closest<HTMLElement>("[data-peek]");
+    if (pk) return void doPeek(pk.getAttribute("data-peek") ?? "");
+    const cp = t.closest<HTMLElement>("[data-copy]");
+    if (cp) {
+      const text = cp.getAttribute("data-copy") ?? "";
+      void navigator.clipboard?.writeText(text).then(
+        () => setStatus("CID copied to the clipboard.", "ok"),
+        () => setStatus("Could not copy (clipboard blocked).", "bad"),
+      );
+      return;
+    }
+    if (t.closest(".bul-older")) return void loadBulletinRecent("older");
+    if (t.closest(".bul-reload")) {
+      state.bul.recent = null;
+      return void loadBulletinRecent("newest");
+    }
+    if (t.closest(".bul-events")) return void scanBulletinEvents();
+    if (t.closest("#bul-events-stop")) state.bul.eventsAbort?.abort();
+  });
+  app.addEventListener("submit", (ev) => {
+    const form = (ev.target as HTMLElement).closest<HTMLFormElement>("form[data-lookup]");
+    if (!form) return;
+    ev.preventDefault();
+    const q = (form.elements.namedItem("q") as HTMLInputElement | null)?.value.trim() ?? "";
+    if (q) void doBulletinLookup(form.getAttribute("data-lookup") === "account" ? "account" : "cid", q);
+  });
+  app.addEventListener("input", (ev) => {
+    const input = ev.target as HTMLInputElement;
+    const form = input.closest<HTMLFormElement>("form[data-lookup]");
+    if (!form) return;
+    if (form.getAttribute("data-lookup") === "account") state.bul.accountLookup.input = input.value;
+    else state.bul.cidLookup.input = input.value;
+  });
+
   // Delegated handler for the per-table CSV export buttons (History page).
   app.addEventListener("click", (ev) => {
     const btn = (ev.target as HTMLElement).closest<HTMLElement>(".export-btn");
@@ -1451,9 +1814,7 @@ function wire(): void {
 
 app.innerHTML = shell();
 // Reflect the matching preset (if any) in the dropdown on first load.
-const matching = PRESETS.find(
-  (p) => p.people === state.endpoints.people && p.assetHub === state.endpoints.assetHub,
-);
+const matching = presetFor(state.endpoints);
 if (matching) document.querySelector<HTMLSelectElement>("#preset")!.value = matching.name;
 wire();
 setTheme(state.theme);

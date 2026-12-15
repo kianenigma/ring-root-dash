@@ -17,6 +17,9 @@ import { SLOW_LAG_MS } from "./config";
 import { identAttr, identCell, table, th } from "./ui";
 import type { GrowthSummary } from "./trends";
 import { fmtDayUtc, sparklineSvg } from "./viz";
+import type { BulletinChain } from "./bulletin";
+import { type BulletinBucket, bulletinSum } from "./trends";
+import { fmtSiBytes } from "./trendsui";
 
 type Status = "ok" | "warn" | "bad" | "";
 
@@ -32,7 +35,7 @@ interface Figure {
   tip?: string;
   /** Storage item / event / RPC the figure is read from. */
   source: string;
-  chain: "People" | "Asset Hub" | "both";
+  chain: "People" | "Asset Hub" | "both" | "Bulletin";
   status?: Status;
 }
 
@@ -44,6 +47,8 @@ export interface OverviewInput {
   history: HistoryResult | null;
   /** People-joined growth from the snapshot store; null hides the sparkline and deltas. */
   growth: GrowthSummary | null;
+  /** Bulletin chain, when its separate connection is up; null hides the section. */
+  bulletin: { chain: BulletinChain | null; buckets: BulletinBucket[] | null } | null;
   /** Wall clock used for "x ago" figures (injected so rendering stays pure). */
   nowMs: number;
 }
@@ -69,7 +74,7 @@ function figure(f: Figure): string {
   return `<div class="metric-card ov-fig${f.status ? ` st-${f.status}` : ""}" title="${escapeHtml(tip)}">
     <div class="metric-head">
       <span class="k">${escapeHtml(f.label)}</span>
-      <span class="metric-chain chain-${f.chain === "People" ? "people" : f.chain === "Asset Hub" ? "ah" : "both"}">${escapeHtml(f.chain === "both" ? "Both chains" : f.chain)}</span>
+      <span class="metric-chain chain-${f.chain === "People" ? "people" : f.chain === "Asset Hub" ? "ah" : f.chain === "Bulletin" ? "bulletin" : "both"}">${escapeHtml(f.chain === "both" ? "Both chains" : f.chain)}</span>
     </div>
     <div class="v"><span>${escapeHtml(f.value)}</span>${statusWord ? `<span class="st-word ${f.status}"><span class="status-dot ${f.status}" aria-hidden="true"></span>${statusWord}</span>` : ""}</div>
     ${f.sub ? `<div class="ov-sub">${f.sub}</div>` : ""}
@@ -439,6 +444,51 @@ function coinageFigures(i: OverviewInput): Figure[] {
   ];
 }
 
+function bulletinFigures(i: OverviewInput): Figure[] | null {
+  const b = i.bulletin;
+  if (!b) return null;
+  const c = b.chain;
+  const age = blockAge(c?.timeMs, i.nowMs);
+  const out: Figure[] = [
+    {
+      label: "Bulletin finalized block",
+      value: c ? `#${n(c.finalized)}` : LOADING,
+      sub: c ? `${age.value} old` : undefined,
+      caption: "Latest final block of the Bulletin file-storage chain.",
+      source: "chainHead finalized block, Timestamp.Now",
+      chain: "Bulletin",
+      status: age.status,
+    },
+    {
+      label: "Files are kept for",
+      value: c && c.retention !== null ? (c.blockTimeMs ? ((d) => `${d.toFixed(d < 10 ? 1 : 0)} days`)((c.retention * c.blockTimeMs) / 86_400_000) : `${n(c.retention)} blocks`) : c ? NA : LOADING,
+      caption: "How long an upload stays retrievable, unless renewed.",
+      source: "TransactionStorage.RetentionPeriod",
+      chain: "Bulletin",
+    },
+  ];
+  if (b.buckets && b.buckets.length) {
+    const s = bulletinSum(b.buckets, i.nowMs, 86_400_000);
+    out.push({
+      label: "Uploaded in the last 24 h",
+      value: fmtSiBytes(s.bytes),
+      sub: `${n(s.items)} items · ${n(s.buckets)} of ${n(s.expected)} hours recorded`,
+      caption: "Data stored on Bulletin over the last day, from the hourly snapshots.",
+      source: "Σ snapshot bul.up",
+      chain: "Bulletin",
+    });
+  }
+  out.push({
+    label: "Permanent storage used",
+    value: c && c.permUsed !== null ? fmtSiBytes(Number(c.permUsed)) : c ? NA : LOADING,
+    sub: c && c.permMax ? `of ${fmtSiBytes(Number(c.permMax))}` : undefined,
+    caption: "Data kept past the retention period through renewals.",
+    source: "DataRenewal.PermanentStorageUsed",
+    chain: "Bulletin",
+  });
+  return out;
+}
+
 function activityFigures(i: OverviewInput): Figure[] | null {
   const h = i.history;
   if (!h) return null;
@@ -530,5 +580,9 @@ export function renderOverview(i: OverviewInput): string {
     ${section("People → Asset Hub propagation", "Whether Asset Hub has the latest member rings, which apps there verify proofs against.", propagationFigures(i))}
     ${activity ? section("Recent activity", "From the Propagation history scan of recent blocks.", activity) : ""}
     ${section("Coinage", "Anonymous cash on the People chain. Details on the Coinage page.", coinageFigures(i))}
+    ${(() => {
+      const bf = bulletinFigures(i);
+      return bf ? section("Bulletin storage", "Polkadot's file-storage chain, where People grants upload allowances. Details on the Bulletin page.", bf) : "";
+    })()}
     ${section("Chains", "Liveness of the two chains and of this connection.", chainFigures(i))}`;
 }

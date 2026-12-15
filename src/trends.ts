@@ -7,7 +7,7 @@
 //   - a chart with nothing left to draw is skipped and listed (with the reason);
 //   - "per day" figures are the change between the last rows of consecutive UTC days.
 
-import type { SnapshotRow } from "./snapshots";
+import { BUL_BUCKET_BLOCKS, type SnapshotRow } from "./snapshots";
 
 const DAY = 86_400_000;
 
@@ -66,7 +66,7 @@ export interface TrendSeries {
   points: Pt[];
 }
 
-export type ValueFormat = "int" | "units";
+export type ValueFormat = "int" | "units" | "bytes";
 
 export interface TrendChart {
   id: string;
@@ -89,7 +89,7 @@ export interface TrendChart {
   lead?: boolean;
 }
 
-export type SectionKey = "people" | "rings" | "propagation" | "coinage" | "assethub";
+export type SectionKey = "people" | "rings" | "propagation" | "coinage" | "assethub" | "bulletin";
 
 export const SECTIONS: { key: SectionKey; title: string; intro: string }[] = [
   { key: "people", title: "People", intro: "How many people have joined, and how fast." },
@@ -97,6 +97,7 @@ export const SECTIONS: { key: SectionKey; title: string; intro: string }[] = [
   { key: "propagation", title: "People → Asset Hub propagation", intro: "Whether Asset Hub keeps up with ring changes sealed on People." },
   { key: "coinage", title: "Coinage", intro: "Anonymous cash on the People chain." },
   { key: "assethub", title: "Asset Hub", intro: "Personhood-related counts on Asset Hub." },
+  { key: "bulletin", title: "Bulletin storage", intro: "Data uploaded to the Bulletin file-storage chain, counted hour by hour." },
 ];
 
 export interface Skipped {
@@ -461,7 +462,116 @@ export function buildTrends(rows: readonly SnapshotRow[]): TrendsModel {
     "Zero at every snapshot in this range.",
   );
 
+  // Bulletin --------------------------------------------------------------
+  const buckets = bulletinBuckets(rows);
+  if (!buckets.length) {
+    skipped.push({ title: "Bulletin uploads", section: "bulletin", reason: "No snapshot in this range has Bulletin data (older rows, or the Bulletin read failed)." });
+  } else {
+    const days = new Map<number, { items: number; bytes: number; n: number; partial: boolean }>();
+    for (const b of buckets) {
+      const d = utcDay(b.endMs);
+      const x = days.get(d) ?? { items: 0, bytes: 0, n: 0, partial: false };
+      x.items += b.items;
+      x.bytes += b.bytes;
+      x.n++;
+      x.partial ||= b.partial;
+      days.set(d, x);
+    }
+    const list = [...days.entries()].sort((a, b) => a[0] - b[0]);
+    // A bucket is ≈ 60.4 min, so a full UTC day holds 23 or 24 of them.
+    const perDay = Math.floor(86_400_000 / BUL_BLOCK_MS / BUL_BUCKET_BLOCKS);
+    const short = list.filter(([, x]) => x.n < perDay).length;
+    const missing = buckets[buckets.length - 1].k - buckets[0].k + 1 - buckets.length;
+    const notes = [
+      `One bar per UTC day: the sum of ${BUL_BUCKET_BLOCKS}-block buckets (≈ 1 h each) that ended that day. Bucket times are estimated at ${(BUL_BLOCK_MS / 1000).toFixed(2)} s per block.`,
+      ...(missing > 0 ? [`${missing} bucket(s) between the first and last were not read by any snapshot, so those hours are missing.`] : []),
+      ...(short > 0 ? [`${short} day(s) have fewer than ${perDay} buckets, where a full day has ${perDay}–${perDay + 1} (the range edge, or missing snapshots).`] : []),
+      ...(buckets.some((b) => b.partial) ? ["Some buckets hit the collector's item cap; their counts are lower bounds."] : []),
+    ];
+    const labels = list.map(([d]) => dayLabel(d));
+    for (const [id, title, caption, key, format, label, source] of [
+      ["bul-bytes", "Data uploaded to Bulletin per day", "Bytes stored on the Bulletin chain each UTC day. Each upload is kept for the retention period (about 14 days) unless it is renewed.", "bytes", "bytes", "Bytes stored", "Σ TransactionInfo.size over each bucket's Transactions(block) (Bulletin)"],
+      ["bul-items", "Files uploaded to Bulletin per day", "Items stored on the Bulletin chain each UTC day (one item per store transaction; a large file can be several items plus a manifest).", "items", "int", "Items stored", "Count of TransactionInfo entries in each bucket's Transactions(block) (Bulletin)"],
+    ] as const) {
+      const points = list.map(([d, x]) => ({ x: d, y: x[key] }));
+      if (points.every((p) => p.y === 0)) {
+        skipped.push({ title, section: "bulletin", reason: `Nothing was uploaded in the ${buckets.length} hour-bucket(s) recorded in this range.` });
+        continue;
+      }
+      charts.push({
+        id,
+        section: "bulletin",
+        title,
+        caption,
+        source,
+        kind: "bar",
+        labels,
+        series: [{ label, slot: 0, points }],
+        format,
+        notes,
+      });
+    }
+  }
+  add(
+    {
+      chart: {
+        id: "bul-perm",
+        section: "bulletin",
+        title: "Permanent storage used",
+        caption: "Bytes the Bulletin chain has committed to keep beyond the retention period (renewed data).",
+        source: "DataRenewal.PermanentStorageUsed (Bulletin)",
+        kind: "area",
+        format: "bytes",
+        series: [{ label: "Permanent storage", slot: 0, points: pts(rows, (r) => r.bul?.perm) }],
+      },
+    },
+    "Zero at every snapshot: nothing has been kept beyond the retention period.",
+  );
+
   return { charts, skipped };
+}
+
+// ---------------------------------------------------------------- Bulletin uploads
+
+/** Assumed Bulletin block time for placing upload buckets in time (measured ≈ 6.04 s). */
+export const BUL_BLOCK_MS = 6_040;
+
+export interface BulletinBucket {
+  k: number;
+  /** Estimated time of the bucket's last block (ms). */
+  endMs: number;
+  items: number;
+  bytes: number;
+  partial: boolean;
+}
+
+/** Upload buckets recorded by the snapshots, de-duplicated by bucket index, oldest first. */
+export function bulletinBuckets(rows: readonly SnapshotRow[]): BulletinBucket[] {
+  const by = new Map<number, BulletinBucket>();
+  for (const r of rows) {
+    const b = r.bul;
+    if (!b?.up) continue;
+    for (const u of b.up) {
+      const endBlock = (u.k + 1) * BUL_BUCKET_BLOCKS - 1;
+      const cur: BulletinBucket = { k: u.k, endMs: r.ts - (b.n - endBlock) * BUL_BLOCK_MS, items: u.i, bytes: u.b, partial: !!u.p };
+      const prev = by.get(u.k);
+      if (!prev || (prev.partial && !cur.partial)) by.set(u.k, cur);
+    }
+  }
+  return [...by.values()].sort((a, b) => a.k - b.k);
+}
+
+/** Totals over buckets that ended within `spanMs` before `nowMs`, and how much of the span they cover. */
+export function bulletinSum(buckets: readonly BulletinBucket[], nowMs: number, spanMs: number) {
+  const inSpan = buckets.filter((b) => b.endMs > nowMs - spanMs && b.endMs <= nowMs);
+  const expected = Math.round(spanMs / BUL_BLOCK_MS / BUL_BUCKET_BLOCKS);
+  return {
+    items: inSpan.reduce((s, b) => s + b.items, 0),
+    bytes: inSpan.reduce((s, b) => s + b.bytes, 0),
+    buckets: inSpan.length,
+    expected,
+    partial: inSpan.some((b) => b.partial),
+  };
 }
 
 // ---------------------------------------------------------------- Overview growth

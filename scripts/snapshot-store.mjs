@@ -88,6 +88,22 @@ export function upgradeRow(r) {
   return clean(out);
 }
 
+/**
+ * Keep `bul` only if well formed. It is optional (older rows and rows whose Bulletin
+ * read failed have none), and a malformed one is dropped rather than failing the row.
+ */
+function sanitizeBul(row) {
+  const b = row.bul;
+  if (b === undefined) return;
+  const ok =
+    b && typeof b === "object" && Number.isInteger(b.n) && b.n > 0 &&
+    (b.up === undefined || (Array.isArray(b.up) && b.up.every((u) => u && Number.isInteger(u.k) && Number.isFinite(u.i) && Number.isFinite(u.b))));
+  if (!ok) {
+    console.warn(`warning: dropping malformed "bul" from row at People #${row.p?.n}`);
+    delete row.bul;
+  }
+}
+
 /** Reject anything that is not a complete, plausible current-schema row. */
 export function validateRow(row) {
   const bad = (m) => {
@@ -99,6 +115,7 @@ export function validateRow(row) {
   for (const c of ["p", "a"]) if (!row[c] || !Number.isInteger(row[c].n) || row[c].n <= 0) bad(`${c}.n`);
   if (!Number.isFinite(row.a.ts)) bad("a.ts");
   if (!row.col || typeof row.col !== "object") bad("col");
+  sanitizeBul(row);
   return row;
 }
 

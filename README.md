@@ -8,7 +8,7 @@ the default network.
 
 It never signs or submits transactions — it only reads storage and events over RPC. Every
 figure names the storage item or event it comes from (hover for a plain-language
-explanation). Pages: **Overview** (default), **Trends**, **Coinage**, **Ring propagation**
+explanation). Pages: **Overview** (default), **Trends**, **Coinage**, **Bulletin**, **Ring propagation**
 and **Propagation history** (plus a summit-only **Stats** page). The URL hash keeps the
 original page ids (`#live`, `#history`), so old links still work; a link to the retired
 `#setup` page opens the Overview.
@@ -34,6 +34,9 @@ Live — re-read on every finalized block.
   time to reach Asset Hub (appears once that scan has run).
 - **Coinage** — coins held, coins waiting in recyclers (with value), free unload tokens used
   in the current period.
+- **Bulletin storage** — finalized block and age, how long files are kept, bytes uploaded
+  in the last 24 h (from snapshots) and permanent storage used. Shown only while the
+  Bulletin connection is up; otherwise the group is simply absent.
 - **Chains** — finalized height, block age (time since the finalized block's on-chain
   timestamp) and runtime version, per chain.
 
@@ -43,14 +46,15 @@ block. A read that fails on a runtime turns into a listed warning and a dash, no
 ## Trends page (snapshot history)
 
 Charts of the recent past — people joined and per day, rings and rebuilds, onboarding
-queue, People → Asset Hub lag, notifier batches, Coinage supply and value, PGAS claims —
+queue, People → Asset Hub lag, notifier batches, Coinage supply and value, PGAS claims,
+Bulletin uploads per day (bytes, items) and permanent storage —
 drawn from hourly snapshots that a scheduled GitHub Action
 ([`snapshot.yml`](.github/workflows/snapshot.yml)) stores on the repo's `data` branch.
 The Overview hero's sparkline and 24h / 7-day deltas come from the same rows.
 
 - **Rolling window:** only the last **30 days** are kept (repository variable
   `SNAPSHOT_RETENTION_DAYS` to change it). The range buttons follow it: 24h · 7d · All.
-- **Small and bounded:** one compact row per hour (~460 bytes), about 330 KB in total
+- **Small and bounded:** one compact row per hour (~460 bytes; ~560 with the Bulletin block), about 330–400 KB in total
   (≈ 18 KB gzipped); the `data` branch is a single commit replaced on every run, and a
   run fails rather than push a store over `SNAPSHOT_MAX_BYTES` (default 5 MiB).
 - **Size at a glance:** each run's job summary, the `data` branch README, `index.json`,
@@ -82,6 +86,42 @@ recycler, alias, free / paid unload tokens), then shows, live:
   Blocks that still cannot be read are listed rather than skipped silently.
 
 If a network has no Coinage instance the page says so instead of showing empty tables.
+
+## Bulletin page
+
+The Bulletin chain stores files (IPFS-addressed blobs) for a limited time; People grants
+the upload allowances over XCM. It has its **own connection** per preset (the drawer's
+*Bulletin* field). That connection is optional: it is opened after People/Asset Hub and
+never delays or breaks them. A wrong genesis, or no answer within 20 s, shows an
+"unavailable" state on this page.
+
+**Bounded reads only.** Bulletin's storage maps (`Transactions`, `Authorizations`,
+`TransactionByContentHash`) grow with use. The dashboard never enumerates them: no
+`getEntries`, key paging or archive scans. It reads constants, single values, point
+lookups by key, a fixed window of recent blocks, and single items on demand, so what a
+page view costs does not depend on how much the chain stores. Measured cost is shown at
+the bottom of the page.
+
+- **Chain** — genesis check, finalized block and age, block time, runtime, retention
+  (`RetentionPeriod`, ≈ 14 days on mainnet), allowance lifetime (`AuthorizationPeriod`),
+  item / block limits, fees, and permanent storage used vs its cap.
+- **Recent uploads** — `Transactions(block)` for the **last 300 blocks** (≈ 30 min),
+  read in batches of 25 keys per request (`+300 older` extends it, up to 3,000 blocks;
+  stops at 3,000 items). Tiles (files, bytes, hashing, codec), a per-block strip, and a
+  table with size, hashing, codec, CID and removal block. **Peek** fetches one item
+  over `bitswap_v1_get` (≤ 512 KiB), checks its SHA-256 against the CID, and shows only
+  its detected type and a 256-byte hex/text head. Content is never rendered.
+- **Uploads over time** (Polkadot only) — 24 h / 7 d / retention-period totals and the
+  bytes due to leave the chain in the next 14 days, summed from the snapshot rows'
+  Bulletin buckets (see BACKEND.md).
+- **Look up** — one CID (or content hash) via `TransactionByContentHash`, or one
+  account's allowance via `Authorizations`, with the event that granted it.
+- **People link** — on demand, the allowance events of the last 200 blocks, and how many
+  arrived from the People chain (`MessageQueue.Processed` origin `Sibling(People)`).
+
+Chain-wide totals (all items held, size histogram, every allowance, top uploaders) would
+need whole-map reads, so the page does not show them. It lists what it leaves out, and
+why, at the bottom.
 
 ## Ring propagation page
 
@@ -197,17 +237,22 @@ state on replay, so cached facts stay correct even if subscriptions or membershi
 
 Three presets (editable in the UI; the last endpoints are saved to `localStorage`):
 
-| Preset          | People                                           | Asset Hub                                       |
-| --------------- | ------------------------------------------------ | ----------------------------------------------- |
-| `polkadot`      | `wss://polkadot-people-rpc.polkadot.io`          | `wss://polkadot-asset-hub-rpc.polkadot.io`      |
-| `polkadot-test` | `wss://polkadot-test.substrate.dev/people`       | `wss://polkadot-test.substrate.dev/asset-hub`   |
-| `paseo-next`    | `wss://paseo-people-next-system-rpc.polkadot.io` | `wss://paseo-asset-hub-next-rpc.polkadot.io`    |
+| Preset          | People                                           | Asset Hub                                       | Bulletin (optional)                          |
+| --------------- | ------------------------------------------------ | ----------------------------------------------- | -------------------------------------------- |
+| `polkadot`      | `wss://polkadot-people-rpc.polkadot.io`          | `wss://polkadot-asset-hub-rpc.polkadot.io`      | `wss://bulletin-rpc.polkadot.io`             |
+| `polkadot-test` | `wss://polkadot-test.substrate.dev/people`       | `wss://polkadot-test.substrate.dev/asset-hub`   | `wss://polkadot-test.substrate.dev/bulletin` |
+| `paseo-next`    | `wss://paseo-people-next-system-rpc.polkadot.io` | `wss://paseo-asset-hub-next-rpc.polkadot.io`    | `wss://paseo-bulletin-next-rpc.polkadot.io`  |
 
 `polkadot` is the default. `polkadot-test` is the fork-test network behind
 <https://polkadot-test.substrate.dev/> (its endpoints come from that deployment's own
 `/api/network` manifest); its runtime is pallet-for-pallet identical to mainnet. The
 retired `summit` network is no longer a preset, and its RPCs no longer answer, so the
 summit-only Stats tab stays hidden.
+
+Bulletin on `polkadot-test` is a fork of mainnet Bulletin (same genesis, so it is labelled
+Polkadot Bulletin). Measured on 2026-12-15, its `RetentionPeriod` was 100,000,000 blocks and
+its node answered `bitswap_v1_get` with "Node is major syncing", so Peek fails there with
+that message. Clearing the Bulletin field turns the connection off.
 
 ### Two runtime families
 
