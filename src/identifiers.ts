@@ -61,7 +61,14 @@ export function identifierLabel(hexInput: string): string {
   const body = hex.slice(2);
   const bytes = bytesOf(body);
 
-  if (body.startsWith(RECYCLER_PREFIX)) return `coinage/recycler #${bytes[16] ?? "?"}`;
+  if (body.startsWith(RECYCLER_PREFIX)) {
+    // b"coinage/recycler" ++ instance id (u32 LE) ++ denomination exponent (u8),
+    // e.g. instance 0 / denomination 5 -> "coinage/recycler 2^5".
+    const instance =
+      ((bytes[16] ?? 0) | ((bytes[17] ?? 0) << 8) | ((bytes[18] ?? 0) << 16) | ((bytes[19] ?? 0) << 24)) >>> 0;
+    const denom = bytes[20] ?? 0;
+    return `coinage/recycler 2^${denom}${instance ? ` (instance ${instance})` : ""}`;
+  }
   if (body.startsWith(PAIDTKN_PREFIX)) {
     const period =
       ((bytes[16] ?? 0) |

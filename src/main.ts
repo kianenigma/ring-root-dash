@@ -1,10 +1,15 @@
-// App entry: shell, connection management, always-live storage subscriptions,
-// and the History page (full-block scan).
+// Polkadot People — app entry: shell, connection management, always-live storage
+// subscriptions, and the scans behind the History and Coinage pages.
 //
-// Three pages: "Live" shows current state via finalized-block subscriptions (no
-// manual refresh); "History" runs an accurate full-block scan of the last day and
-// auto-starts on connect; "Setup" verifies the chain's initial-setup steps
-// (one snapshot on connect, manual refresh).
+// Pages (the URL hash keeps the original ids so old links keep working):
+//   - "overview" (default): adoption headline + health figures for both chains,
+//     re-read on every finalized block;
+//   - "coinage": Coinage pallet state (live) + a recent-events window that is
+//     scanned only once the page is first opened;
+//   - "live" (Ring propagation): ring-root state on People and Asset Hub, live;
+//   - "history" (Propagation history): accurate full-block scan, auto-starts on connect;
+//   - "setup" (Setup checks): initial-setup verification, one snapshot per connect;
+//   - "stats": summit-only usage stats.
 
 import "./styles.css";
 import {
@@ -54,6 +59,28 @@ import { fetchSetup, type SetupState } from "./setup";
 import { renderSetup } from "./setupui";
 import { renderAhLive, renderHistory, renderInTransit, renderPeopleLive } from "./ui";
 import { escapeHtml } from "./format";
+import { fetchOverviewExtras, type OverviewExtras } from "./overview";
+import { renderOverview } from "./overviewui";
+import {
+  blocksForWindow,
+  type CoinageEventsWindow,
+  type CoinageLive,
+  fetchCoinage,
+  peopleBlockTime,
+  scanCoinageEvents,
+} from "./coinage";
+import { renderCoinage, renderCoinageEvents } from "./coinageui";
+import { fetchSnapshotIndex, fetchSnapshotsDetailed, SnapshotsUnavailableError } from "./snapshots";
+import { buildTrends, type GrowthSummary, growthSummary, type RangeKey, rangesFor } from "./trends";
+import {
+  closeTrendFullscreen,
+  drawTrendCharts,
+  openTrendFullscreen,
+  renderTrends,
+  resetTrendFullscreenZoom,
+  trendTitle,
+  type TrendsView,
+} from "./trendsui";
 
 interface Sub {
   unsubscribe: () => void;
@@ -86,7 +113,26 @@ interface AppState {
   statsAutoStarted: boolean;
   /** Throttle for incremental stats syncs triggered by finalized blocks. */
   statsLastSync: number;
-  page: "live" | "history" | "setup" | "stats";
+  /** Overview-only reads (chain vitals, people counts); null until the first read. */
+  overview: OverviewExtras | null;
+  overviewBusy: boolean;
+  /** Coinage pallet state (feeds the Coinage page and the Overview's Coinage figures). */
+  coinage: CoinageLive | null;
+  coinageBusy: boolean;
+  coinageLastMs: number;
+  /** Recent Coinage events window; scanned only once the Coinage page is opened. */
+  coinageEvents: CoinageEventsWindow | null;
+  coinageEventsStarted: boolean;
+  /** Abort for the older-history (backwards) events scan, while one runs. */
+  coinageEventsAbort: AbortController | null;
+  coinageEventsProgress: string | null;
+  /** Guards the forward (new blocks) events scan. */
+  coinageTailBusy: boolean;
+  page: "overview" | "trends" | "coinage" | "live" | "history" | "setup" | "stats";
+  /** Trends page (snapshot history); independent of the RPC connection. */
+  trends: TrendsView;
+  /** Overview hero growth (people joined) from the last 30 days of snapshots. */
+  growth: GrowthSummary | null;
   /** Per-table collapse/filter state, keyed by table id; survives live re-renders. */
   tableUi: Map<string, { collapsed: boolean; filter: string }>;
   /** Colour theme preference (persisted); "system" follows the OS. */
@@ -113,7 +159,19 @@ const state: AppState = {
   statsAbort: null,
   statsAutoStarted: false,
   statsLastSync: 0,
-  page: "live",
+  overview: null,
+  overviewBusy: false,
+  coinage: null,
+  coinageBusy: false,
+  coinageLastMs: 0,
+  coinageEvents: null,
+  coinageEventsStarted: false,
+  coinageEventsAbort: null,
+  coinageEventsProgress: null,
+  coinageTailBusy: false,
+  page: "overview",
+  trends: { range: "all", ranges: rangesFor(30), status: "idle", result: null, model: null, error: null, nowMs: Date.now(), repo: null },
+  growth: null,
   tableUi: new Map(),
   theme: loadTheme(),
 };
@@ -131,14 +189,39 @@ const THEME_OPTIONS: Array<{ value: ThemePref; label: string; icon: string; titl
   { value: "dark", label: "Dark", icon: "☾", title: "Always dark" },
 ];
 
+/** One-line page intros, shown under each page title. */
+const PAGE_HEADS: Record<string, { title: string; lede: string }> = {
+  coinage: { title: "Coinage", lede: "Anonymous cash on the People chain: instances, denominations, recyclers, unload tokens and recent events. Live." },
+  live: { title: "Ring propagation", lede: "Ring roots on People and what Asset Hub has received, re-read on every finalized block, and what is still in transit." },
+  history: { title: "Propagation history", lede: "Every block in the window, both chains: register → ring built (People) → received (Asset Hub), with timings." },
+  setup: { title: "Setup checks", lede: "Verifies the on-chain state written by the initial-setup scripts and shows the values in use. A snapshot per connect." },
+  stats: { title: "Summit stats", lede: "Usage statistics accumulated from the summit start to the chain tip. Summit network only." },
+};
+
+function pageHead(id: keyof typeof PAGE_HEADS): string {
+  const h = PAGE_HEADS[id];
+  return `<div class="page-head"><div><h2 class="page-title">${h.title}</h2><p class="page-lede">${h.lede}</p></div></div>`;
+}
+
 function shell(): string {
   const presetOptions = PRESETS.map((p) => `<option value="${p.name}">${p.name}</option>`).join("");
   return `
-  <header>
-    <div class="masthead">
-      <h1>Ring Root Propagation</h1>
-      <div class="masthead-tools">
-        <label class="preset-pick" title="Switch the People + Asset Hub endpoint pair. Choose a preset or edit the fields below for a custom network.">Network
+  <header class="top">
+    <div class="top-inner">
+      <a class="brand" href="#overview" title="Polkadot People — a community dashboard, not an official Polkadot site.">
+        <span class="brand-mark" aria-hidden="true"><span></span></span>
+        <span class="brand-text"><span class="brand-name">Polkadot People</span><span class="brand-tag">community dashboard · read-only</span></span>
+      </a>
+      <button type="button" class="conn-toggle" id="conn-toggle" aria-expanded="false" aria-controls="conn-drawer" title="Show or edit the two RPC endpoints. Ring roots built on People are notified to Asset Hub over XCM; the line animates while live blocks arrive.">
+        <span class="pipeline" id="pipeline">
+          <span class="pipe-node pipe-people"><i></i>People</span>
+          <span class="link-line" aria-hidden="true"></span>
+          <span class="pipe-node pipe-ah"><i></i>Asset Hub</span>
+        </span>
+        <span class="conn-caret" aria-hidden="true">▾</span>
+      </button>
+      <div class="top-tools">
+        <label class="preset-pick" title="Switch the People + Asset Hub endpoint pair. Choose a preset, or open the endpoints panel for a custom network."><span class="preset-label">Network</span>
           <select id="preset"><option value="">custom</option>${presetOptions}</select>
         </label>
         <div class="theme-pick" role="group" aria-label="Colour theme" title="Colour theme. 'Auto' follows your operating system; Light and Dark pin it.">
@@ -149,34 +232,44 @@ function shell(): string {
         </div>
       </div>
     </div>
-    <div class="pipeline" id="pipeline">
-      <div class="node node-people">
-        <div class="node-name"><span class="node-dot"></span>People chain</div>
-        <label title="People chain RPC (members pallet + members-notifier). Rings are built here."><span class="visually-hidden">People RPC</span><input id="ep-people" value="${escapeHtml(state.endpoints.people)}" placeholder="wss://…" spellcheck="false" /></label>
-      </div>
-      <div class="link">
-        <span class="link-label" title="Ring roots built on People are notified to Asset Hub over XCM; this dashboard measures that propagation.">ring roots</span>
-        <span class="link-line"></span>
-        <button id="connect" title="Connect to both endpoints and start live subscriptions. Live panels then update on every finalized block — no manual refresh.">Connect</button>
-      </div>
-      <div class="node node-ah">
-        <div class="node-name"><span class="node-dot"></span>Asset Hub</div>
-        <label title="Asset Hub chain RPC (members-subscriber). Ring roots are received here."><span class="visually-hidden">Asset Hub RPC</span><input id="ep-ah" value="${escapeHtml(state.endpoints.assetHub)}" placeholder="wss://…" spellcheck="false" /></label>
-      </div>
-    </div>
-    <div class="header-foot">
-      <nav class="tabs">
-        <button class="tab active" data-page="live" title="Current state, read live from chain storage on every finalized block.">Live</button>
-        <button class="tab" data-page="history" title="Accurate full-block scan of the last day: register → ring built → received on AH.">History</button>
-        <button class="tab" data-page="setup" title="Verify the initial-setup steps (assets, pools, chunks, collections, invites, games, airdrops) and show the live values used.">Setup</button>
-        <button class="tab hidden" data-page="stats" id="stats-tab" title="Summit usage statistics, accumulated from the start of the summit (2026-06-18 09:00 CET) to the chain tip. Summit network only.">Stats</button>
-      </nav>
-      <div id="status" class="status"></div>
-      <div id="runtime-chip" class="runtime-chip hidden"></div>
+    <div class="conn-drawer hidden" id="conn-drawer">
+      <label class="ep ep-people" title="People chain RPC (members pallet + members-notifier). Rings are built here."><span class="ep-name"><i></i>People chain RPC</span><input id="ep-people" value="${escapeHtml(state.endpoints.people)}" placeholder="wss://…" spellcheck="false" /></label>
+      <span class="ep-arrow" aria-hidden="true" title="Ring roots built on People are notified to Asset Hub over XCM.">ring roots →</span>
+      <label class="ep ep-ah" title="Asset Hub chain RPC (members-subscriber). Ring roots are received here."><span class="ep-name"><i></i>Asset Hub RPC</span><input id="ep-ah" value="${escapeHtml(state.endpoints.assetHub)}" placeholder="wss://…" spellcheck="false" /></label>
+      <button id="connect" title="Connect to both endpoints and start live subscriptions. Pages then update on every finalized block — no manual refresh.">Connect</button>
     </div>
   </header>
+  <div class="tabbar">
+    <div class="tabbar-inner">
+      <nav class="tabs" aria-label="Pages">
+        <button class="tab active" data-page="overview" title="How many people have joined, and the health of the People chain and Asset Hub at a glance. Live.">Overview</button>
+        <button class="tab" data-page="trends" title="Recent history (a rolling window, default 30 days) from hourly snapshots: people joined, rings, propagation lag, Coinage, PGAS.">Trends</button>
+        <button class="tab" data-page="coinage" title="The Coinage pallet: anonymous coins, denominations, recyclers, unload tokens and recent events. Live.">Coinage</button>
+        <button class="tab" data-page="live" title="Ring-root state on People and Asset Hub, read live on every finalized block, and what is still in transit between them.">Ring propagation</button>
+        <button class="tab" data-page="history" title="Accurate full-block scan: register → ring built (People) → received on Asset Hub, with timings.">Propagation history</button>
+        <button class="tab" data-page="setup" title="Verify the initial-setup steps (assets, pools, chunks, collections, invites, games, airdrops) and show the live values used.">Setup checks</button>
+        <button class="tab hidden" data-page="stats" id="stats-tab" title="Summit usage statistics, accumulated from the start of the summit (2026-06-18 09:00 CET) to the chain tip. Summit network only.">Stats</button>
+      </nav>
+      <div class="tabbar-status">
+        <div id="runtime-chip" class="runtime-chip hidden"></div>
+        <div id="status" class="status"></div>
+      </div>
+    </div>
+  </div>
   <main>
-    <div id="live-page" class="page">
+    <div id="overview-page" class="page">
+      <div id="overview-root"><div class="empty-state big">Connecting…</div></div>
+    </div>
+    <div id="trends-page" class="page hidden">
+      <div id="trends-root"></div>
+    </div>
+    <div id="coinage-page" class="page hidden">
+      ${pageHead("coinage")}
+      <div id="coinage-root"></div>
+      <div id="coinage-events"></div>
+    </div>
+    <div id="live-page" class="page hidden">
+      ${pageHead("live")}
       <div class="grid">
         <div id="people"></div>
         <div id="ah"></div>
@@ -184,46 +277,57 @@ function shell(): string {
       <div id="intransit"></div>
     </div>
     <div id="history-page" class="page hidden">
+      ${pageHead("history")}
       <div class="hist-toolbar">
-        <span class="hist-load-label" title="Each button scans that much more history, going further into the past, and keeps what's already loaded (appended below). The most recent 1h auto-loads on connect. Every block in the range is read on both chains (accurate, not fast).">Load older:</span>
+        <span class="hist-load-label" title="Each button scans that much more history, going further into the past, and keeps what's already loaded (appended below). The most recent 1h auto-loads on connect. Every block in the range is read on both chains (accurate, not fast).">Load older</span>
+        <span class="btn-group">
         <button class="load-history" data-window="60000" title="Scan 1 more minute of older history.">+1m</button>
         <button class="load-history" data-window="600000" title="Scan 10 more minutes of older history.">+10m</button>
         <button class="load-history" data-window="3600000" title="Scan 1 more hour of older history.">+1h</button>
         <button class="load-history" data-window="21600000" title="Scan 6 more hours of older history.">+6h</button>
         <button class="load-history" data-window="86400000" title="Scan 1 more day of older history.">+1d</button>
         <button class="load-history" data-window="604800000" title="Scan 1 more week of older history. This reads every block on both chains over a week (~300k blocks/chain) and can take a long while — use Stop to cancel.">+1w</button>
+        </span>
         <button id="stop-history" class="hidden" title="Abort the in-progress history scan.">Stop</button>
         <span id="progress" class="progress hidden"></span>
+        <span class="toolbar-gap"></span>
         <span id="cache-stat" class="cache-stat" title="Local IndexedDB cache of scanned blocks, keyed per chain (genesis). Blocks already cached are replayed from disk instead of re-querying the chain, so re-loading an overlapping range is instant. 'blocks' is how many blocks are cached across all networks; size is an approximate, origin-wide figure reported by the browser.">cache: …</span>
+        <span class="btn-group">
         <button id="export-cache" title="Download the whole local block cache (all networks) as a JSON file you can share.">Export</button>
         <button id="import-cache" title="Merge a previously exported cache JSON into your local cache. Only finalized (immutable) blocks are cached, so merging never conflicts. A file from a different schema version is rejected.">Import</button>
+        </span>
         <input id="cache-file" type="file" accept="application/json,.json" class="hidden" />
         <button id="clear-cache" title="Delete the entire local block cache (IndexedDB) for all networks. The next scan re-fetches from the chain.">Clear cache</button>
       </div>
-      <div id="history"></div>
+      <div id="history-root"></div>
     </div>
     <div id="setup-page" class="page hidden">
+      ${pageHead("setup")}
       <div class="hist-toolbar">
         <button id="refresh-setup" title="Re-read all setup-related storage from both chains. The Setup page is a snapshot (taken on connect), not a live subscription.">Refresh</button>
         <span id="setup-meta" class="hist-load-label"></span>
       </div>
-      <div id="setup"></div>
+      <div id="setup-root"></div>
     </div>
     <div id="stats-page" class="page hidden">
+      ${pageHead("stats")}
       <div class="hist-toolbar">
         <button id="refresh-stats" title="Clear the stats cache and re-scan the whole summit window from chain — a full fresh reload (slower, but guarantees every chart is current and in sync).">Refresh</button>
         <span id="stats-progress" class="progress hidden"></span>
       </div>
-      <div id="stats"></div>
+      <div id="stats-root"></div>
     </div>
   </main>
   <footer>
-    Read-only — no transactions are ever signed or submitted. Live panels subscribe to each chain's
-    finalized-block stream. History scans every block in the window on both chains (accurate, not fast)
-    and reconstructs: register (People) → ring built (People) → received (Asset Hub). Setup verifies
-    the on-chain state written by individuality's scripts/initial-setup and shows the values in use.
+    <div class="footer-inner">
+      <p><b>Polkadot People</b> is a community dashboard: read-only, no transactions are ever signed or submitted. It is not an official Polkadot or Parity site.</p>
+      <p>Overview, Coinage and Ring propagation subscribe to each chain's finalized-block stream. Propagation history scans every
+      block in the window on both chains (accurate, not fast) and reconstructs: register (People) → ring
+      built (People) → received (Asset Hub). Trends read hourly snapshots published to the repository's <code>data</code> branch. Setup checks verify the on-chain state written by
+      individuality's scripts/initial-setup and show the values in use.</p>
+    </div>
   </footer>
-  <div id="chart-modal" class="modal hidden">
+  <div id="chart-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Propagation times, full screen">
     <div class="modal-bar">
       <span class="modal-title">Propagation times over scanned window</span>
       <button id="chart-modal-reset" title="Reset pan/zoom to fit all data">reset zoom</button>
@@ -231,7 +335,7 @@ function shell(): string {
     </div>
     <div class="modal-canvas-wrap"><canvas id="chart-modal-canvas"></canvas></div>
   </div>
-  <div id="stats-chart-modal" class="modal hidden">
+  <div id="stats-chart-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="stats-chart-title">
     <div class="modal-bar">
       <span class="modal-title" id="stats-chart-title">Chart</span>
       <button id="stats-chart-reset" title="Reset pan/zoom to fit all data">reset zoom</button>
@@ -279,6 +383,11 @@ function setRuntimeChip(conns: Connections | null): void {
 
 /** The header pipeline's link between the two chains: animating while live blocks
  *  arrive, red once a chain read or subscription has failed, plain otherwise. */
+function setDrawer(open: boolean): void {
+  document.querySelector("#conn-drawer")!.classList.toggle("hidden", !open);
+  document.querySelector("#conn-toggle")!.setAttribute("aria-expanded", String(open));
+}
+
 function setLink(kind: "idle" | "live" | "down"): void {
   const el = document.querySelector<HTMLDivElement>("#pipeline")!;
   el.classList.toggle("live", kind === "live");
@@ -300,14 +409,14 @@ function setProgress(p: Progress | null): void {
 /** The active tab, read from the URL hash (so a reload restores it). */
 function pageFromHash(): AppState["page"] {
   const h = location.hash.replace(/^#/, "");
-  if (h === "history" || h === "setup") return h;
+  if (h === "trends" || h === "coinage" || h === "live" || h === "history" || h === "setup") return h;
   if (h === "stats" && isSummit(state.endpoints)) return "stats";
-  return "live";
+  return "overview";
 }
 
 function setPage(page: AppState["page"]): void {
   state.page = page;
-  for (const pg of ["live", "history", "setup", "stats"] as const)
+  for (const pg of ["overview", "trends", "coinage", "live", "history", "setup", "stats"] as const)
     document.querySelector(`#${pg}-page`)!.classList.toggle("hidden", pg !== page);
   for (const t of document.querySelectorAll<HTMLElement>(".tab"))
     t.classList.toggle("active", t.getAttribute("data-page") === page);
@@ -316,6 +425,16 @@ function setPage(page: AppState["page"]): void {
   // Chart.js can't measure the canvas while its tab is hidden; fix up on reveal.
   if (page === "history") resizeTimingChart();
   if (page === "stats") redrawStatsCharts();
+  // Overview / Coinage only re-render while visible, so bring them up to date on reveal.
+  if (page === "overview") renderOverviewSection();
+  if (page === "trends") {
+    if (state.trends.status === "idle") void loadTrends(state.trends.range);
+    else renderTrendsSection();
+  }
+  if (page === "coinage") {
+    renderCoinageSection();
+    startCoinageEvents();
+  }
 }
 
 /** True if a table-search input inside `containerSel` currently has focus.
@@ -404,12 +523,14 @@ function liveStatus(): void {
 function renderHistorySection(): void {
   // Don't wipe a history search box mid-type during progressive updates.
   if (searchFocusedIn("#history-page")) return;
-  const el = document.querySelector("#history")!;
+  const el = document.querySelector("#history-root")!;
   el.innerHTML = state.history ? renderHistory(state.history, state.endpoints) : "";
   applyTables(el);
   // The chart is a canvas hydrated by Chart.js, so it must be (re)drawn after the
   // panel's innerHTML is swapped in (or torn down when there's no history).
   drawTimingChart(el, state.history);
+  // The Overview's "Recent activity" figures are derived from the history scan.
+  renderOverviewSection();
 }
 
 /** Redraw every chart on the page. Chart.js resolves colours from CSS variables once,
@@ -417,6 +538,84 @@ function renderHistorySection(): void {
 function redrawAllCharts(): void {
   renderHistorySection();
   if (state.statsResult) redrawStatsCharts();
+  renderTrendsSection();
+}
+
+// ---------- Trends page + Overview growth (snapshot store) ----------
+
+const SNAPSHOT_ENV = (import.meta as unknown as { env?: Record<string, string | boolean | undefined> }).env ?? {};
+const REPO = typeof SNAPSHOT_ENV.VITE_GITHUB_REPOSITORY === "string" && SNAPSHOT_ENV.VITE_GITHUB_REPOSITORY ? SNAPSHOT_ENV.VITE_GITHUB_REPOSITORY : null;
+/** `?snapshots=<base url>` points the client at another snapshot store (testing, mirrors). */
+const SNAPSHOT_OVERRIDE = new URLSearchParams(location.search).get("snapshots");
+const snapshotBase = (): { baseUrl?: string } => (SNAPSHOT_OVERRIDE ? { baseUrl: SNAPSHOT_OVERRIDE } : {});
+
+function renderTrendsSection(): void {
+  if (state.page !== "trends") return;
+  const el = document.querySelector("#trends-root")!;
+  state.trends.nowMs = Date.now();
+  state.trends.repo = REPO;
+  // Keep an open data table open across re-renders.
+  const open = [...el.querySelectorAll<HTMLElement>("[data-trend-card] details[open]")].map((d) =>
+    d.closest<HTMLElement>("[data-trend-card]")!.getAttribute("data-trend-card"),
+  );
+  el.innerHTML = renderTrends(state.trends);
+  for (const id of open) el.querySelector(`[data-trend-card="${id}"] details`)?.setAttribute("open", "");
+  drawTrendCharts(el, state.trends.model);
+}
+
+let trendsSeq = 0;
+async function loadTrends(range: RangeKey): Promise<void> {
+  const seq = ++trendsSeq;
+  const t = state.trends;
+  t.range = range;
+  t.status = "loading";
+  renderTrendsSection();
+  try {
+    // The range options follow the store's retention (index.json); an option that no
+    // longer exists (retention lowered) falls back to everything stored.
+    const index = await fetchSnapshotIndex(snapshotBase());
+    t.ranges = rangesFor(index.retentionDays);
+    const spec = t.ranges.find((r) => r.key === range) ?? t.ranges[t.ranges.length - 1];
+    t.range = spec.key;
+    const now = Date.now();
+    const res = await fetchSnapshotsDetailed({
+      ...snapshotBase(),
+      from: spec.ms === null ? undefined : now - spec.ms,
+      to: now,
+    });
+    if (seq !== trendsSeq) return;
+    if (!res.index.rows) {
+      t.status = "empty";
+      t.result = null;
+      t.model = null;
+    } else {
+      t.status = "ready";
+      t.result = res;
+      t.model = buildTrends(res.rows);
+    }
+    t.error = null;
+  } catch (e) {
+    if (seq !== trendsSeq) return;
+    if (e instanceof SnapshotsUnavailableError) {
+      t.status = "empty";
+      t.model = null;
+      t.result = null;
+    } else t.status = "error";
+    t.error = (e as Error).message;
+  }
+  renderTrendsSection();
+}
+
+/** Overview hero: people-joined growth over the last 30 days of hourly snapshots (or
+ *  the whole store, when it keeps less). Silent on failure — the hero shows no sparkline. */
+async function loadGrowth(): Promise<void> {
+  try {
+    const rows = (await fetchSnapshotsDetailed({ ...snapshotBase(), from: Date.now() - 30 * 86_400_000 })).rows;
+    state.growth = growthSummary(rows);
+  } catch {
+    state.growth = null;
+  }
+  renderOverviewSection();
 }
 
 /** Open the full-screen chart modal with a snapshot of the current history. */
@@ -478,7 +677,7 @@ function downloadJson(filename: string, obj: unknown): void {
 
 function renderSetupSection(): void {
   if (searchFocusedIn("#setup-page")) return;
-  const el = document.querySelector("#setup")!;
+  const el = document.querySelector("#setup-root")!;
   el.innerHTML = state.setup ? renderSetup(state.setup) : "";
   applyTables(el);
   document.querySelector("#setup-meta")!.textContent = state.setup
@@ -525,7 +724,7 @@ function setStatsProgress(p: StatsProgress | null): void {
 /** (Re)draw all metric charts from the current result (after innerHTML swaps or tab reveal). */
 function redrawStatsCharts(): void {
   if (!state.statsResult) return;
-  const el = document.querySelector("#stats")!;
+  const el = document.querySelector("#stats-root")!;
   const startMs = state.statsResult.startMs;
   for (const m of state.statsResult.metrics) drawMetricChart(el, m, startMs);
   drawFlowChart(el, "count", state.statsResult.recyclerFlow, startMs);
@@ -542,7 +741,7 @@ function statsChartTitle(key: string): string {
 
 function renderStatsSection(): void {
   if (searchFocusedIn("#stats-page")) return;
-  const el = document.querySelector("#stats")!;
+  const el = document.querySelector("#stats-root")!;
   if (!state.statsResult) {
     el.innerHTML = "";
     destroyMetricCharts();
@@ -556,7 +755,7 @@ function renderStatsSection(): void {
 function updateStatsTab(): void {
   const summit = isSummit(state.endpoints);
   document.querySelector("#stats-tab")!.classList.toggle("hidden", !summit);
-  if (!summit && state.page === "stats") setPage("live");
+  if (!summit && state.page === "stats") setPage("overview");
 }
 
 /** Scan the summit window and render. `full` re-scans from scratch (cache replays the
@@ -615,6 +814,220 @@ function maybeSyncStatsLive(): void {
   void doLoadStats(false);
 }
 
+// ---------- Overview page ----------
+
+function renderOverviewSection(): void {
+  if (state.page !== "overview") return;
+  if (searchFocusedIn("#overview-page")) return;
+  if (!state.conns && !state.people && !state.assetHub && !state.growth) return;
+  const el = document.querySelector("#overview-root")!;
+  el.innerHTML = renderOverview({
+    people: state.people,
+    assetHub: state.assetHub,
+    extras: state.overview,
+    coinage: state.coinage,
+    history: state.history,
+    growth: state.growth,
+    nowMs: Date.now(),
+  });
+  applyTables(el);
+}
+
+/** Re-read the Overview-only figures (vitals every time; people counts throttled). */
+function refreshOverview(conns: Connections): void {
+  if (state.overviewBusy) return;
+  state.overviewBusy = true;
+  fetchOverviewExtras(conns, state.overview?.counts ?? null)
+    .then((x) => {
+      if (state.conns !== conns) return; // reconnected meanwhile
+      state.overview = x;
+      renderOverviewSection();
+    })
+    .catch((e) => setStatus(`Overview read failed: ${(e as Error).message}`, "bad"))
+    .finally(() => {
+      state.overviewBusy = false;
+    });
+}
+
+// ---------- Coinage page ----------
+
+/** Coinage state is re-read at most this often (it iterates a few hundred entries). */
+const COINAGE_REFRESH_MS = 6_000;
+/** Default recent-events window, and the chunk size the scan renders progressively in. */
+const COINAGE_EVENTS_WINDOW_MS = 6 * 3_600_000;
+const COINAGE_EVENTS_CHUNK = 600;
+
+function renderCoinageSection(): void {
+  if (state.page !== "coinage") return;
+  if (searchFocusedIn("#coinage-root")) return;
+  const el = document.querySelector("#coinage-root")!;
+  el.innerHTML = state.coinage
+    ? renderCoinage(state.coinage, Date.now())
+    : state.conns
+      ? `<div class="empty-state big">Reading Coinage state…</div>`
+      : "";
+  applyTables(el);
+  renderCoinageEventsSection();
+}
+
+function renderCoinageEventsSection(): void {
+  if (state.page !== "coinage") return;
+  if (searchFocusedIn("#coinage-events")) return;
+  const el = document.querySelector("#coinage-events")!;
+  el.innerHTML = state.coinageEventsStarted
+    ? renderCoinageEvents(
+        { window: state.coinageEvents, progress: state.coinageEventsProgress },
+        state.coinage,
+        state.endpoints.people,
+      )
+    : "";
+  applyTables(el);
+  // Older-scan buttons are disabled while a backwards scan runs.
+  for (const b of el.querySelectorAll<HTMLButtonElement>(".coinage-older")) b.disabled = !!state.coinageEventsAbort;
+}
+
+function refreshCoinage(conns: Connections): void {
+  if (state.coinageBusy || Date.now() - state.coinageLastMs < COINAGE_REFRESH_MS) return;
+  state.coinageBusy = true;
+  fetchCoinage(conns.people, conns.assetHub)
+    .then((c) => {
+      if (state.conns !== conns) return;
+      state.coinage = c;
+      state.coinageLastMs = Date.now();
+      renderCoinageSection();
+      renderOverviewSection();
+      void extendCoinageEventsToTip(conns, c.finalized);
+    })
+    .catch((e) => setStatus(`Coinage read failed: ${(e as Error).message}`, "bad"))
+    .finally(() => {
+      state.coinageBusy = false;
+    });
+}
+
+/** Merge a scanned block range into the events window (kept newest first). Ranges
+ *  never overlap: older scans go below `fromBlock`, tail scans above `toBlock`. */
+function mergeCoinageEvents(
+  from: number,
+  to: number,
+  r: { events: CoinageEventsWindow["events"]; failed: number[] },
+): void {
+  const w = state.coinageEvents;
+  if (!w) {
+    state.coinageEvents = { fromBlock: from, toBlock: to, fromTimeMs: null, toTimeMs: null, ...r };
+    return;
+  }
+  w.events = [...w.events, ...r.events].sort((a, b) => b.block - a.block);
+  w.failed = [...w.failed, ...r.failed].sort((a, b) => a - b);
+  w.fromBlock = Math.min(w.fromBlock, from);
+  w.toBlock = Math.max(w.toBlock, to);
+}
+
+async function refreshCoinageWindowTimes(conns: Connections): Promise<void> {
+  const w = state.coinageEvents;
+  if (!w) return;
+  const [f, t] = await Promise.all([
+    peopleBlockTime(conns.people, w.fromBlock).catch(() => null),
+    peopleBlockTime(conns.people, w.toBlock).catch(() => null),
+  ]);
+  if (state.coinageEvents !== w) return;
+  w.fromTimeMs = f;
+  w.toTimeMs = t;
+}
+
+/** Scan `windowMs` of People blocks below the current window (or below the tip on the
+ *  first run), newest chunk first, re-rendering after every chunk. */
+async function scanCoinageOlder(windowMs: number): Promise<void> {
+  const conns = state.conns;
+  if (!conns || state.coinageEventsAbort) return;
+  const abort = new AbortController();
+  state.coinageEventsAbort = abort;
+  try {
+    const top = state.coinageEvents
+      ? state.coinageEvents.fromBlock - 1
+      : (await conns.people.client.getFinalizedBlock()).number;
+    // First scan on this connection: probe the newest block before committing to
+    // thousands of reads. Endpoints without historical-state RPCs fail every block
+    // (after retries), which would otherwise take minutes to find out.
+    if (!state.coinageEvents) {
+      const probe = await scanCoinageEvents(conns.people, top, top, () => {}, abort.signal);
+      if (state.conns !== conns) return;
+      if (probe.failed.length) {
+        state.coinageEvents = {
+          fromBlock: top,
+          toBlock: top,
+          fromTimeMs: null,
+          toTimeMs: null,
+          events: [],
+          failed: probe.failed,
+          unreadable: true,
+        };
+        return;
+      }
+    }
+    const count = await blocksForWindow(conns.people, top, windowMs);
+    const floor = Math.max(1, top - count + 1);
+    const total = (top - floor + 1).toLocaleString();
+    let hi = top;
+    while (hi >= floor) {
+      if (abort.signal.aborted || state.conns !== conns) break;
+      const lo = Math.max(floor, hi - COINAGE_EVENTS_CHUNK + 1);
+      const done = top - hi;
+      state.coinageEventsProgress = `Scanning People blocks… ${done.toLocaleString()}/${total}`;
+      renderCoinageEventsSection();
+      const r = await scanCoinageEvents(
+        conns.people,
+        lo,
+        hi,
+        (d) => {
+          state.coinageEventsProgress = `Scanning People blocks… ${(done + d).toLocaleString()}/${total}`;
+          const el = document.querySelector("#coinage-events .progress");
+          if (el) el.textContent = state.coinageEventsProgress;
+        },
+        abort.signal,
+      );
+      if (state.conns !== conns) return;
+      mergeCoinageEvents(lo, hi, r);
+      await refreshCoinageWindowTimes(conns);
+      renderCoinageEventsSection();
+      hi = lo - 1;
+    }
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") setStatus(`Coinage events scan failed: ${(e as Error).message}`, "bad");
+  } finally {
+    if (state.coinageEventsAbort === abort) {
+      state.coinageEventsAbort = null;
+      state.coinageEventsProgress = null;
+      renderCoinageEventsSection();
+    }
+  }
+}
+
+/** Keep the events window glued to the tip: scan blocks finalized since its top. */
+async function extendCoinageEventsToTip(conns: Connections, head: number): Promise<void> {
+  const w = state.coinageEvents;
+  if (!w || w.unreadable || state.coinageTailBusy || head <= w.toBlock) return;
+  state.coinageTailBusy = true;
+  try {
+    const from = w.toBlock + 1;
+    const r = await scanCoinageEvents(conns.people, from, head, () => {}, new AbortController().signal);
+    if (state.conns !== conns || state.coinageEvents !== w) return;
+    mergeCoinageEvents(from, head, r);
+    await refreshCoinageWindowTimes(conns);
+    renderCoinageEventsSection();
+  } catch {
+    // Transient; the next refresh retries from the same top.
+  } finally {
+    state.coinageTailBusy = false;
+  }
+}
+
+/** First visit to the Coinage page on this connection: scan the default window. */
+function startCoinageEvents(): void {
+  if (!state.conns || state.coinageEventsStarted) return;
+  state.coinageEventsStarted = true;
+  void scanCoinageOlder(COINAGE_EVENTS_WINDOW_MS);
+}
+
 function teardownSubs(): void {
   for (const s of state.subs) {
     try {
@@ -632,10 +1045,13 @@ function startLiveSubscriptions(conns: Connections): void {
     next: () => {
       if (state.peopleBusy) return;
       state.peopleBusy = true;
+      refreshOverview(conns);
+      refreshCoinage(conns);
       fetchPeopleLive(conns.people)
         .then((p) => {
           state.people = p;
           renderPeople();
+          renderOverviewSection();
           liveStatus();
           maybeSyncStatsLive();
         })
@@ -661,6 +1077,7 @@ function startLiveSubscriptions(conns: Connections): void {
         .then((a) => {
           state.assetHub = a;
           renderAh();
+          renderOverviewSection();
           liveStatus();
           maybeSyncStatsLive();
         })
@@ -711,6 +1128,14 @@ async function doConnect(): Promise<void> {
   state.historyAcc = null;
   state.historyAutoStarted = false;
   state.setup = null;
+  state.overview = null;
+  state.coinage = null;
+  state.coinageLastMs = 0;
+  state.coinageEventsAbort?.abort();
+  state.coinageEventsAbort = null;
+  state.coinageEventsProgress = null;
+  state.coinageEvents = null;
+  state.coinageEventsStarted = false;
   state.statsAbort?.abort();
   state.stats = null;
   state.statsResult = null;
@@ -720,6 +1145,9 @@ async function doConnect(): Promise<void> {
   document.querySelector("#people")!.innerHTML = "";
   document.querySelector("#ah")!.innerHTML = "";
   document.querySelector("#intransit")!.innerHTML = "";
+  document.querySelector("#overview-root")!.innerHTML = `<div class="empty-state big">Connecting…</div>`;
+  document.querySelector("#coinage-root")!.innerHTML = "";
+  document.querySelector("#coinage-events")!.innerHTML = "";
   renderHistorySection();
   renderSetupSection();
   renderStatsSection();
@@ -733,6 +1161,11 @@ async function doConnect(): Promise<void> {
     state.conns = conns;
     setRuntimeChip(conns);
     startLiveSubscriptions(conns);
+    // Opened straight onto the Coinage page (e.g. a reload on #coinage): start its scan.
+    if (state.page === "coinage") {
+      renderCoinageSection();
+      startCoinageEvents();
+    }
     // Auto-start a 1-hour history scan for this connection (runs in background).
     if (!state.historyAutoStarted) {
       state.historyAutoStarted = true;
@@ -748,6 +1181,7 @@ async function doConnect(): Promise<void> {
   } catch (e) {
     setLink("down");
     setRuntimeChip(null);
+    setDrawer(true);
     setStatus(`Connect failed: ${(e as Error).message}`, "bad");
   }
 }
@@ -907,7 +1341,7 @@ function wire(): void {
         setStatus("Cache is empty — nothing to export.", "bad");
         return;
       }
-      downloadJson("ring-root-cache.json", { ...data, exportedAt: Date.now() });
+      downloadJson("polkadot-people-cache.json", { ...data, exportedAt: Date.now() });
       setStatus(`Exported cache: ${data.blocks.length.toLocaleString()} block row(s).`, "ok");
     })();
   });
@@ -965,27 +1399,65 @@ function wire(): void {
   const closeStatsModal = (): void => {
     statsModal.classList.add("hidden");
     closeStatsFullscreen();
+    closeTrendFullscreen();
   };
   app.addEventListener("click", (ev) => {
     const fs = (ev.target as HTMLElement).closest<HTMLElement>(".chart-fs");
     if (fs) {
       const key = fs.getAttribute("data-chart");
       if (!key) return;
-      document.querySelector("#stats-chart-title")!.textContent = statsChartTitle(key);
       statsModal.classList.remove("hidden");
-      if (!openStatsFullscreen(statsCanvas, key)) closeStatsModal();
+      if (key.startsWith("trend:")) {
+        document.querySelector("#stats-chart-title")!.textContent = trendTitle(key.slice(6)) ?? "Chart";
+        if (!openTrendFullscreen(statsCanvas, key.slice(6))) closeStatsModal();
+      } else {
+        document.querySelector("#stats-chart-title")!.textContent = statsChartTitle(key);
+        if (!openStatsFullscreen(statsCanvas, key)) closeStatsModal();
+      }
       return;
     }
     const rz = (ev.target as HTMLElement).closest<HTMLElement>(".chart-zoom-reset");
     if (rz) resetStatsZoom(rz.getAttribute("data-chart") ?? "");
   });
   document.querySelector("#stats-chart-close")!.addEventListener("click", closeStatsModal);
-  document.querySelector("#stats-chart-reset")!.addEventListener("click", () => resetFullscreenZoom());
+  document.querySelector("#stats-chart-reset")!.addEventListener("click", () => {
+    resetFullscreenZoom();
+    resetTrendFullscreenZoom();
+  });
+
+  // Trends range filter (re-rendered with the page → delegated).
+  app.addEventListener("click", (ev) => {
+    const b = (ev.target as HTMLElement).closest<HTMLElement>("[data-range]");
+    if (b) void loadTrends(b.getAttribute("data-range") as RangeKey);
+  });
+
+  // Endpoint drawer under the header pipeline.
+  const connToggle = document.querySelector<HTMLButtonElement>("#conn-toggle")!;
+  connToggle.addEventListener("click", () => setDrawer(connToggle.getAttribute("aria-expanded") !== "true"));
+
+  // Deep links: follow hash changes (brand link, back/forward, pasted #page links).
+  window.addEventListener("hashchange", () => {
+    const pg = pageFromHash();
+    if (pg !== state.page) setPage(pg);
+    window.scrollTo(0, 0);
+  });
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;
     if (!modal.classList.contains("hidden")) closeModal();
     if (!statsModal.classList.contains("hidden")) closeStatsModal();
+  });
+
+  // Coinage events: "+1h/+6h older" and Stop (re-rendered with the panel → delegated).
+  app.addEventListener("click", (ev) => {
+    const t = ev.target as HTMLElement;
+    const older = t.closest<HTMLElement>(".coinage-older");
+    if (older) {
+      if (state.coinageEvents?.unreadable) return;
+      void scanCoinageOlder(Number(older.getAttribute("data-window")));
+      return;
+    }
+    if (t.closest("#coinage-stop")) state.coinageEventsAbort?.abort();
   });
 
   // Delegated handler for the per-table CSV export buttons (History page).
@@ -1039,3 +1511,9 @@ setTheme(state.theme);
 setPage(pageFromHash());
 void refreshCacheStat();
 void doConnect();
+void loadGrowth();
+// Snapshots publish hourly; refresh the Overview growth (and an open Trends page) every 10 min.
+setInterval(() => {
+  void loadGrowth();
+  if (state.page === "trends" && state.trends.status !== "loading") void loadTrends(state.trends.range);
+}, 600_000);

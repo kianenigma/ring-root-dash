@@ -10,15 +10,11 @@
 // used by the tables) is drawn as a horizontal marker so stalls stand out. The chart
 // is an overview, not an exact plot — overlapping points are dropped (see dedupe).
 
-import { Chart, type ChartConfiguration, type Plugin, registerables } from "chart.js";
-import zoomPlugin from "chartjs-plugin-zoom";
+import type { ChartConfiguration, Plugin } from "chart.js";
 import { SLOW_LAG_MS } from "./config";
 import type { HistoryResult, RegistrationDelay } from "./domain";
 import { fmtDuration } from "./format";
-
-Chart.register(...registerables, zoomPlugin);
-Chart.defaults.font.family = cssVar("--font-ui", "system-ui, sans-serif");
-Chart.defaults.font.size = 11;
+import { axisStyle, Chart, crosshair, htmlTooltip, vizTheme } from "./viz";
 
 /** The inline (History page) chart, and the optional full-screen modal chart. */
 let instance: Chart | null = null;
@@ -29,6 +25,12 @@ export function timingChartHtml(): string {
   return `<div class="chart">
     <div class="chart-legend">
       <span class="chart-title" title="Pipeline durations per registration over the timespan scanned locally: reg→onboard (queue + cohort gating + OCW build on People), onboard→AH (propagation), and total (end-to-end). The dashed line marks the ${fmtDuration(SLOW_LAG_MS)} slow threshold used by the tables. Load more history to extend the x axis. Scroll to zoom, drag to pan. An overview — overlapping points are not drawn.">Propagation times over scanned window</span>
+      <span class="chart-keys">
+        <span><i class="key key-line slot-0"></i>reg→onboard</span>
+        <span><i class="key key-line slot-1"></i>onboard→AH</span>
+        <span><i class="key key-line slot-2"></i>total</span>
+        <span><i class="key key-ref"></i>slow ≥ ${fmtDuration(SLOW_LAG_MS)}</span>
+      </span>
       <button class="chart-fullscreen" title="Open this chart full screen">⤢ full screen</button>
       <button class="chart-reset" title="Reset pan/zoom to fit all data">reset zoom</button>
     </div>
@@ -93,32 +95,30 @@ function points(
   return out;
 }
 
-function cssVar(name: string, fallback: string): string {
-  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  return v || fallback;
-}
-
 /** Build the full Chart.js config from the history data — shared by the inline
  *  chart and the full-screen modal. */
 function buildConfig(h: HistoryResult): ChartConfiguration<"line", { x: number; y: number }[]> {
   // Stage colours follow chain identity: the People-side stage in the People colour,
   // the hop to Asset Hub in the AH colour, and the end-to-end total in the accent.
-  const stagePeople = cssVar("--series-a", "#552bbf");
-  const stageAh = cssVar("--series-b", "#007cc2");
-  const stageTotal = cssVar("--series-c", "#e6007a");
-  const bad = cssVar("--bad", "#c62839");
-  const muted = cssVar("--muted", "#666c7d");
-  const text = cssVar("--text", "#15171f");
-  const border = cssVar("--border", "#dcdfe7");
-  const fontUi = cssVar("--font-ui", "system-ui, sans-serif");
+  // Categorical slots in fixed order: People-side stage, the hop to Asset Hub, end-to-end.
+  const t = vizTheme();
+  const [stagePeople, stageAh, stageTotal] = t.series;
+  const ref = t.ref;
+  const fontUi = t.font;
+  const ax = axisStyle(t);
 
   const dataset = (label: string, color: string, pick: (r: RegistrationDelay) => number | null) => ({
     label,
     data: points(h.registrations, pick),
     borderColor: color,
     backgroundColor: color,
-    pointRadius: 2.5,
-    pointHoverRadius: 4.5,
+    pointRadius: 3,
+    pointHoverRadius: 5,
+    pointBorderColor: t.surface,
+    pointBorderWidth: 1,
+    pointHoverBorderColor: t.surface,
+    pointHoverBorderWidth: 2,
+    pointHitRadius: 8,
     borderWidth: 1.5,
     tension: 0,
     spanGaps: false,
@@ -134,15 +134,15 @@ function buildConfig(h: HistoryResult): ChartConfiguration<"line", { x: number; 
       const ctx = chart.ctx;
       ctx.save();
       ctx.beginPath();
-      ctx.setLineDash([5, 4]);
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = bad;
+      ctx.setLineDash([6, 4]);
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = ref;
       ctx.moveTo(left, y);
       ctx.lineTo(right, y);
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.fillStyle = bad;
-      ctx.font = `11px ${fontUi}`;
+      ctx.fillStyle = t.text;
+      ctx.font = `600 11px ${fontUi}`;
       ctx.textAlign = "right";
       ctx.textBaseline = "bottom";
       ctx.fillText(`slow ≥ ${fmtDuration(SLOW_LAG_MS)}`, right - 4, y - 3);
@@ -167,29 +167,29 @@ function buildConfig(h: HistoryResult): ChartConfiguration<"line", { x: number; 
       interaction: { mode: "nearest", intersect: false },
       scales: {
         x: {
+          ...ax,
           type: "linear",
-          title: { display: true, text: "scanned window", color: muted },
-          ticks: { color: muted, maxRotation: 0, autoSkip: true, maxTicksLimit: 8, callback: (v) => xLabel(Number(v)) },
-          grid: { color: border },
+          grid: { display: false },
+          title: { display: true, text: "registration time (local)", color: t.muted },
+          ticks: { ...ax.ticks, maxRotation: 0, autoSkip: true, maxTicksLimit: 8, callback: (v) => xLabel(Number(v)) },
         },
         y: {
+          ...ax,
           type: "linear",
           min: 0,
           // Keep the threshold marker visible even when all data is below it.
           suggestedMax: SLOW_LAG_MS * 1.15,
-          title: { display: true, text: "duration", color: muted },
-          ticks: { color: muted, callback: (v) => fmtDuration(Number(v)) },
-          grid: { color: border },
+          title: { display: true, text: "duration", color: t.muted },
+          ticks: { ...ax.ticks, callback: (v) => fmtDuration(Number(v)) },
         },
       },
       plugins: {
-        legend: { labels: { color: text, usePointStyle: true, boxWidth: 8, padding: 14 } },
+        legend: { display: false },
         tooltip: {
-          callbacks: {
-            title: (items) => (items.length ? xLabel(Number(items[0].parsed.x)) : ""),
-            label: (item) => `${item.dataset.label}: ${fmtDuration(Number(item.parsed.y))}`,
-          },
+          enabled: false,
+          external: htmlTooltip({ title: (x) => xLabel(x), value: (y) => fmtDuration(y) }),
         },
+        vizCrosshair: { color: t.axis },
         zoom: {
           // Scroll wheel to zoom, drag to pan — both axes. "reset zoom" restores fit.
           pan: { enabled: true, mode: "xy" },
@@ -197,7 +197,7 @@ function buildConfig(h: HistoryResult): ChartConfiguration<"line", { x: number; 
         },
       },
     },
-    plugins: [thresholdMarker],
+    plugins: [thresholdMarker, crosshair],
   };
 }
 

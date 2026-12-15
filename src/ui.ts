@@ -247,7 +247,7 @@ export function renderAhLive(a: AhLive, consoleUrl: string): string {
     <h3 title="${TIPS.subscriberProcessing}">Subscriber processing</h3>
     <table class="kv">
       <tr>${th("Last processed sequence", TIPS.lastProcessedSeq)}<td>${pr.lastProcessedSequence}</td></tr>
-      <tr>${th("Last batch received", TIPS.lastBatchReceived)}<td>${fmtTime(pr.lastBatchReceivedTimeS, "s")} (${fmtAgo(pr.lastBatchReceivedTimeS)})</td></tr>
+      <tr>${th("Last batch received", TIPS.lastBatchReceived)}<td>${pr.lastBatchReceivedTimeS > 0n ? `${fmtTime(pr.lastBatchReceivedTimeS, "s")} (${fmtAgo(pr.lastBatchReceivedTimeS)})` : `<span class="muted" title="ProcessingState on this Asset Hub runtime has no last_batch_received_time field.">not available on this runtime</span>`}</td></tr>
       <tr>${th("Last replay request", TIPS.lastReplayRequest)}<td>${pr.lastReplayRequestTimeS > 0n ? `${fmtTime(pr.lastReplayRequestTimeS, "s")} (${fmtAgo(pr.lastReplayRequestTimeS)})` : "—"}</td></tr>
       <tr>${th("Generation", TIPS.generation)}<td>${a.generation ?? "—"}</td></tr>
     </table>
@@ -332,7 +332,7 @@ export function renderHistory(h: HistoryResult, ep: Endpoints): string {
   return `
   <section class="panel full">
     ${timingChartHtml()}
-    <h2>History <small>3-stage pipeline: register → ring built (People) → received (AH)</small></h2>
+    <h2>Scanned window <small>3-stage pipeline: register → ring built (People) → received (AH)</small></h2>
     ${notes}
     ${summary}
     ${renderRegistrationDelays(h.registrations, ep)}

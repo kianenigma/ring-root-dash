@@ -5,7 +5,7 @@
 export const TIPS = {
   // Core concepts
   identifier:
-    "Collection identifier — a 32-byte id for a ring-membership collection. Shown as a friendly label (people, people-lite, coinage/recycler #n, …); hover a row's id cell to see the full 0x-hex value.",
+    "Collection identifier — a 32-byte id for a ring-membership collection. Shown as a friendly label (people, people-lite, coinage/recycler 2^d, coinage/paidtkn #period, …); hover a row's id cell to see the full 0x-hex value.",
   ringIndex:
     "Ring index — a collection is split into fixed-capacity rings; this is the index of one ring within the collection. As the collection grows, new members fill higher ring indices.",
   revision:

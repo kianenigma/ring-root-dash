@@ -1,0 +1,142 @@
+name: Snapshot metrics
+
+# "Backend without a server": once an hour, read a compact metrics row from Polkadot
+# People + Asset Hub at their finalized heads and merge it into the orphan `data`
+# branch, which the static site reads over raw.githubusercontent.com. Read-only on
+# chain; never signs. Architecture, layout and setup: BACKEND.md.
+#
+# The branch keeps only the last SNAPSHOT_RETENTION_DAYS days of rows (default 30) and
+# is a single commit that every run replaces, so neither the files nor the history grow.
+#
+# Manual runs (Actions tab -> Snapshot metrics -> Run workflow) can backfill history
+# instead: set `from` (ISO date or People block number) and `step` (e.g. 1h, 6h, 1d).
+
+on:
+  schedule:
+    # Minute 17, not :00 — the top of the hour is when GitHub's scheduler is most
+    # congested, and scheduled runs can be delayed (or occasionally dropped) then.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      from:
+        description: "Backfill from (ISO date or People block number). Empty = one live snapshot. Clamped to the retention window (SNAPSHOT_RETENTION_DAYS, default last 30 days): older rows are not kept."
+        required: false
+        default: ""
+      to:
+        description: "Backfill to (ISO date or People block number). Empty = finalized head."
+        required: false
+        default: ""
+      step:
+        description: "Backfill step (15m, 1h, 6h, 1d, 1w)"
+        required: false
+        default: "1h"
+
+permissions:
+  contents: write # push to the data branch
+
+# Serialize every writer of the data branch. Never cancel: a queued hourly run is
+# cheap and a cancelled backfill would waste its RPC work.
+concurrency:
+  group: snapshot-data
+  cancel-in-progress: false
+
+env:
+  DATA_BRANCH: data
+  # Optional overrides (repository variables); default to the public parity RPCs.
+  SNAPSHOT_PEOPLE_WS: ${{ vars.SNAPSHOT_PEOPLE_WS }}
+  SNAPSHOT_AH_WS: ${{ vars.SNAPSHOT_AH_WS }}
+  # Rolling retention (days of rows kept) and the hard size cap (bytes) above which the
+  # run fails instead of pushing. Set repository variables of the same names to change.
+  SNAPSHOT_RETENTION_DAYS: ${{ vars.SNAPSHOT_RETENTION_DAYS || 30 }}
+  SNAPSHOT_MAX_BYTES: ${{ vars.SNAPSHOT_MAX_BYTES || 5242880 }}
+  # True only for a manual run with a `from` input (scheduled runs have no inputs).
+  BACKFILL: ${{ github.event_name == 'workflow_dispatch' && inputs.from != '' }}
+  # Optional bucket mirror; the mirror step is skipped while this secret is unset.
+  S3_BUCKET: ${{ secrets.SNAPSHOT_S3_BUCKET }}
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.from != '' && 180 || 15 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # `postinstall` runs `papi` (offline, from the committed .papi/metadata).
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Collect first, into a temp file. If any RPC read fails the script exits
+      # non-zero and nothing is published: the run fails without a partial row.
+      - name: Collect live snapshot
+        if: env.BACKFILL != 'true'
+        run: node scripts/snapshot.mjs --row-out "$RUNNER_TEMP/rows.ndjson" --timeout 300
+
+      # Backfill: resumes against what the data branch already has (samples within
+      # step/2 of an existing row are skipped), so re-running continues where it stopped.
+      # `from` is clamped to the retention window (the script logs it when it does).
+      - name: Collect backfill
+        if: env.BACKFILL == 'true'
+        env:
+          FROM: ${{ inputs.from }}
+          TO: ${{ inputs.to }}
+          STEP: ${{ inputs.step }}
+        run: |
+          set -euo pipefail
+          existing="$RUNNER_TEMP/existing"
+          if git ls-remote --exit-code --heads origin "$DATA_BRANCH" >/dev/null; then
+            git fetch --quiet --depth=1 origin "$DATA_BRANCH"
+            mkdir -p "$existing"
+            git archive FETCH_HEAD snapshots | tar -x -C "$existing" || true
+          fi
+          args=(--from "$FROM" --step "$STEP" --concurrency 6 --row-out "$RUNNER_TEMP/rows.ndjson")
+          [ -n "$TO" ] && args+=(--to "$TO")
+          [ -f "$existing/snapshots/index.json" ] && args+=(--out "$existing/snapshots")
+          node scripts/snapshot.mjs "${args[@]}"
+
+      # Also runs after a failed backfill, to keep the complete rows gathered before
+      # the failure. A failed live run has written no rows file, so nothing is pushed
+      # (the job still fails, from the collect step). Prunes rows older than the
+      # retention window, replaces the branch with one commit (force-with-lease), and
+      # writes the store's size table to the job summary. Fails without pushing if the
+      # store would exceed SNAPSHOT_MAX_BYTES.
+      - name: Publish to the data branch
+        id: publish
+        if: ${{ !cancelled() }}
+        run: |
+          if [ ! -s "$RUNNER_TEMP/rows.ndjson" ]; then
+            echo "no rows collected; nothing to publish"
+            exit 0
+          fi
+          scripts/snapshot-publish.sh "$RUNNER_TEMP/rows.ndjson"
+
+      # Optional mirror to an S3-compatible bucket (Cloudflare R2, Backblaze B2, ...).
+      # Runs only when the SNAPSHOT_S3_BUCKET secret is set; see BACKEND.md.
+      - name: Mirror to S3-compatible bucket
+        if: ${{ !cancelled() && env.S3_BUCKET != '' && steps.publish.outputs.dir != '' }}
+        env:
+          S3_ENDPOINT: ${{ secrets.SNAPSHOT_S3_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.SNAPSHOT_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SNAPSHOT_S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.SNAPSHOT_S3_REGION || 'auto' }}
+          DIR: ${{ steps.publish.outputs.dir }}
+        run: |
+          set -euo pipefail
+          endpoint=()
+          [ -n "$S3_ENDPOINT" ] && endpoint=(--endpoint-url "$S3_ENDPOINT")
+          # 1. New/changed partitions, 2. index.json, 3. delete what the branch no longer
+          # has (pruned partitions, and layout-1 daily.ndjson/latest.json). This order
+          # means readers never see an index pointing at a file that is not there.
+          aws s3 sync "$DIR/snapshots" "s3://$S3_BUCKET/snapshots" "${endpoint[@]}" \
+            --exclude index.json \
+            --cache-control "public, max-age=300" --content-type "application/x-ndjson"
+          aws s3 cp "$DIR/snapshots/index.json" "s3://$S3_BUCKET/snapshots/index.json" "${endpoint[@]}" \
+            --cache-control "public, max-age=60" --content-type "application/json"
+          aws s3 sync "$DIR/snapshots" "s3://$S3_BUCKET/snapshots" "${endpoint[@]}" \
+            --delete --exclude index.json

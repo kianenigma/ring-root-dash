@@ -10,11 +10,9 @@
 // full-screen view zooms with a bare wheel. The full-screen modal rebuilds the chart
 // from a stored config, so any chart can be promoted to full screen by its key.
 
-import { Chart, type ChartConfiguration, type ChartDataset, registerables } from "chart.js";
-import zoomPlugin from "chartjs-plugin-zoom";
+import type { ChartConfiguration, ChartDataset } from "chart.js";
 import type { MetricResult, RecyclerFlow } from "./stats";
-
-Chart.register(...registerables, zoomPlugin);
+import { axisStyle, Chart, crosshair, fmtCompact, htmlTooltip, vizTheme } from "./viz";
 
 type LineConfig = ChartConfiguration<"line", { x: number; y: number }[]>;
 
@@ -22,10 +20,6 @@ const inlineInstances = new Map<string, Chart>(); // chartKey -> inline chart
 const configs = new Map<string, LineConfig>(); // chartKey -> full-screen config
 let fullscreenInstance: Chart | null = null;
 
-function cssVar(name: string, fallback: string): string {
-  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  return v || fallback;
-}
 function xLabel(ms: number): string {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, "0");
@@ -52,9 +46,8 @@ function lineConfig(
   fullscreen: boolean,
   opts: { cash: boolean; legend: boolean },
 ): LineConfig {
-  const muted = cssVar("--muted", "#9aa3b2");
-  const border = cssVar("--border", "#2a2f3a");
-  const text = cssVar("--text", "#e6e9ef");
+  const t = vizTheme();
+  const ax = axisStyle(t);
   return {
     type: "line",
     data: { datasets },
@@ -66,60 +59,78 @@ function lineConfig(
       interaction: { mode: "index", intersect: false },
       scales: {
         x: {
+          ...ax,
           type: "linear",
           min: startMs,
-          ticks: { color: muted, maxRotation: 0, autoSkip: true, maxTicksLimit: fullscreen ? 10 : 5, callback: (v) => xLabel(Number(v)) },
-          grid: { color: border },
+          grid: { display: false },
+          ticks: { ...ax.ticks, maxRotation: 0, autoSkip: true, maxTicksLimit: fullscreen ? 10 : 5, callback: (v) => xLabel(Number(v)) },
         },
         y: {
+          ...ax,
           type: "linear",
           min: 0,
-          ticks: { color: muted, maxTicksLimit: fullscreen ? 8 : 4, callback: (v) => fmtNum(Number(v), opts.cash) },
-          grid: { color: border },
+          ticks: { ...ax.ticks, maxTicksLimit: fullscreen ? 8 : 4, callback: (v) => (opts.cash ? fmtNum(Number(v), true) : fmtCompact(Number(v))) },
         },
       },
       plugins: {
-        legend: { display: opts.legend, labels: { color: text, usePointStyle: true, boxWidth: 8, padding: 12 } },
+        legend: {
+          display: opts.legend,
+          align: "start",
+          labels: { color: t.muted, usePointStyle: true, pointStyle: "line", boxWidth: 14, padding: 12 },
+        },
         tooltip: {
-          callbacks: {
-            title: (items) => (items.length ? xLabel(Number(items[0].parsed.x)) : ""),
-            label: (item) => `${item.dataset.label}: ${fmtNum(Number(item.parsed.y), opts.cash)}${opts.cash ? " CASH" : ""}`,
-          },
+          enabled: false,
+          external: htmlTooltip({
+            title: (x) => xLabel(x),
+            value: (y) => `${fmtNum(y, opts.cash)}${opts.cash ? " CASH" : ""}`,
+          }),
         },
         zoom: zoomOptions(fullscreen),
+        vizCrosshair: { color: t.axis },
       },
     },
+    plugins: [crosshair],
   };
 }
 
 function metricDatasets(metric: MetricResult): ChartDataset<"line", { x: number; y: number }[]>[] {
-  const accent = cssVar("--accent", "#e6007a");
-  const accentSoft = cssVar("--accent-soft", "rgba(230,0,122,0.10)");
+  const t = vizTheme();
   return [
     {
       label: metric.label,
       data: metric.points,
-      borderColor: accent,
-      backgroundColor: accentSoft,
+      borderColor: t.series[0],
+      backgroundColor: t.seriesSoft[0],
       fill: true,
       pointRadius: 0,
-      pointHoverRadius: 3,
-      borderWidth: 1.5,
-      tension: 0.15,
+      pointHoverRadius: 4,
+      pointHoverBorderColor: t.surface,
+      pointHoverBorderWidth: 2,
+      borderWidth: 2,
+      tension: 0,
     },
   ];
 }
 
 function flowDatasets(flow: RecyclerFlow, which: "count" | "value"): ChartDataset<"line", { x: number; y: number }[]>[] {
-  const ok = cssVar("--ok", "#1a7f4b");
-  const okSoft = cssVar("--ok-soft", "rgba(26,127,75,0.10)");
-  const bad = cssVar("--bad", "#c62839");
-  const badSoft = cssVar("--bad-soft", "rgba(198,40,57,0.10)");
+  // Identity, not status: inflow/outflow take categorical slots 1 and 2 (status
+  // green/red would read as good/bad). Two overlapping series: lines only, no fills.
+  const t = vizTheme();
   const s = flow[which];
-  return [
-    { label: "inflow (loaded)", data: s.inflow, borderColor: ok, backgroundColor: okSoft, fill: true, pointRadius: 0, pointHoverRadius: 3, borderWidth: 1.5, tension: 0.15 },
-    { label: "outflow (unloaded)", data: s.outflow, borderColor: bad, backgroundColor: badSoft, fill: true, pointRadius: 0, pointHoverRadius: 3, borderWidth: 1.5, tension: 0.15 },
-  ];
+  const line = (label: string, data: { x: number; y: number }[], color: string) => ({
+    label,
+    data,
+    borderColor: color,
+    backgroundColor: color,
+    fill: false,
+    pointRadius: 0,
+    pointHoverRadius: 4,
+    pointHoverBorderColor: t.surface,
+    pointHoverBorderWidth: 2,
+    borderWidth: 2,
+    tension: 0,
+  });
+  return [line("inflow (loaded)", s.inflow, t.series[0]), line("outflow (unloaded)", s.outflow, t.series[1])];
 }
 
 function render(root: ParentNode, selector: string, key: string, inline: LineConfig, full: LineConfig): void {

@@ -95,6 +95,7 @@ function proxiesTable(id: string, title: string, proxies: ProxyEntry[] | null): 
     rows: body,
     cols: 5,
     searchable: true,
+    scroll: true,
   });
 }
 
@@ -330,6 +331,7 @@ function renderAhSetup(a: AhSetup): string {
       rows: poolRows,
       cols: 3,
       searchable: true,
+      scroll: true,
     })}
 
     ${amountsTable("setup-dotns-allowance", "Attestation allowance (DotnsGateway)", TIPS.setupAllowances, a.dotnsAllowances)}

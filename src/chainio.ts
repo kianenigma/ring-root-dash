@@ -61,3 +61,36 @@ export async function firstBlockAtLeast(
   }
   return result;
 }
+
+/**
+ * Count the keys of a storage map without decoding any values, stopping at `cap`.
+ * Used to decide whether a map is small enough to iterate (getEntries) in the
+ * browser: on some networks a map like Coinage.CoinsByOwner has hundreds of
+ * thousands of entries, which would exhaust the tab's memory if decoded on every
+ * refresh. `pallet`/`item` are resolved against the chain's own metadata, so a map
+ * the runtime lacks rejects (callers treat that as "unavailable").
+ */
+export async function countKeys(
+  client: PolkadotClient,
+  pallet: string,
+  item: string,
+  cap: number,
+  pageSize = 1000,
+): Promise<{ count: number; capped: boolean }> {
+  const query = client.getUnsafeApi().query as unknown as Record<
+    string,
+    Record<string, { getKey: () => Promise<string> | string }>
+  >;
+  const entry = query[pallet]?.[item];
+  if (!entry) throw new Error(`${pallet}.${item} is not in this runtime`);
+  const prefix = await entry.getKey();
+  let count = 0;
+  let start: string | null = null;
+  for (;;) {
+    const keys: string[] = await client._request<string[]>("state_getKeysPaged", [prefix, pageSize, start]);
+    count += keys.length;
+    if (keys.length < pageSize) return { count, capped: false };
+    if (count >= cap) return { count, capped: true };
+    start = keys[keys.length - 1];
+  }
+}
