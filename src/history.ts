@@ -37,6 +37,7 @@ import type {
   TimedEvent,
 } from "./domain";
 import { ringKeyStr } from "./domain";
+import { FixedSizeBinary } from "polkadot-api";
 import type { AhApi, AhFeatures, ChainConn, PeopleApi, PeopleFeatures } from "./papi";
 
 const EMPTY_PEOPLE: PeopleExtract = { t: null, added: [], built: [], onboard: [] };
@@ -52,7 +53,9 @@ export interface Progress {
 }
 export type ProgressFn = (p: Progress) => void;
 
-const CONCURRENCY = 16;
+/** Blocks read in parallel per chain. Kept low on purpose: the public RPC nodes are
+ *  shared, and a scan only runs when someone asks for it. */
+const CONCURRENCY = 6;
 
 interface BuildRec {
   block: number;
@@ -263,17 +266,9 @@ export async function scanHistory(
     } catch (err) {
       notes.push(`Could not read AH subscribed collections: ${(err as Error).message}`);
     }
-    try {
-      for (const e of await people.api.query.Members.Members.getEntries({ at: "finalized" })) {
-        const pos = e.value as { type: string; value?: { ring_index: number } };
-        memberRing.set(e.keyArgs[1].asHex(), {
-          identifier: e.keyArgs[0].asHex(),
-          ringIndex: pos.type === "Included" && pos.value ? pos.value.ring_index : null,
-        });
-      }
-    } catch (err) {
-      notes.push(`Could not read current Members for attribution: ${(err as Error).message}`);
-    }
+    // Which collection/ring a registered key belongs to is looked up per key after each
+    // chunk (point reads of Members.Members), never by reading the whole map: it holds
+    // every member key of every collection (300k+ on paseo-next).
 
     // Earliest already-cached block per chain → its timestamp, so the first load
     // can show max(default window, cached extent) instead of just the default window.
@@ -339,16 +334,12 @@ export async function scanHistory(
   // block's time — no default-window floor (CACHE-2). Startup just makes the cached
   // region contiguous to the tip; a later +window load extends below the cached extent.
   // First load with no cache: scan the default window below the head.
-  let targetMs: number;
-  if (isFirstLoad) {
-    const cachedFloors = [acc.pCachedFromTimeMs, acc.aCachedFromTimeMs].filter(
-      (t): t is number => t != null,
-    );
-    targetMs = cachedFloors.length ? Math.min(...cachedFloors) : acc.scanFloorMs - windowMs;
-  } else {
-    targetMs = acc.scanFloorMs - windowMs;
-  }
-  targetMs = Math.max(0, targetMs);
+  // Every load (the first one too) scans exactly `windowMs` below what is loaded. The
+  // cache only saves the network reads for blocks it already holds; it never makes a
+  // load reach further back on its own (a returning visitor with a week-old cache
+  // must not trigger a week-long gap fill).
+  void isFirstLoad;
+  const targetMs = Math.max(0, acc.scanFloorMs - windowMs);
 
   const pTo = acc.pMinScanned - 1; // one below the earliest already scanned (or head on first load)
   const aTo = acc.aMinScanned - 1;
@@ -426,13 +417,11 @@ export async function scanHistory(
   // ---- Merge raw per-block extracts into the chunk stage. Filtering/attribution
   // uses current-session subscribed/memberRing state, so cached raw facts re-filter
   // correctly even if subscriptions or membership changed since they were cached. ----
+  // Registrations are attributed after the chunk (see resolveMembers), so they are
+  // staged raw here.
+  const stageAdded: Array<{ key: string; block: number; timeMs: number | null }> = [];
   const mergePeople = (n: number, e: PeopleExtract) => {
-    for (const key of e.added) {
-      const attr = a.memberRing.get(key);
-      if (!attr || !a.subscribed.has(attr.identifier)) continue;
-      stageRegs.push({ key, block: n, timeMs: e.t });
-      stageEvents.push({ chain: "people", block: n, timeMs: e.t, kind: "Registered", identifier: attr.identifier, detail: short(key) });
-    }
+    for (const key of e.added) stageAdded.push({ key, block: n, timeMs: e.t });
     for (const b of e.built) {
       if (!a.subscribed.has(b.id)) continue;
       const k = ringKeyStr({ identifier: b.id, ringIndex: b.ri });
@@ -600,6 +589,17 @@ export async function scanHistory(
 
   await Promise.all([peopleScan, ahScan]);
 
+  // ---- Attribute this chunk's registrations: one Members.Members point read per new
+  // key and subscribed collection (cost follows the registrations in the window, not
+  // the size of the map). ----
+  await resolveMembers(people, a, stageAdded.map((x) => x.key), signal);
+  for (const x of stageAdded) {
+    const attr = a.memberRing.get(x.key);
+    if (!attr || !a.subscribed.has(attr.identifier)) continue;
+    stageRegs.push(x);
+    stageEvents.push({ chain: "people", block: x.block, timeMs: x.timeMs, kind: "Registered", identifier: attr.identifier, detail: short(x.key) });
+  }
+
   // ---- Commit the chunk atomically: fold the stage into the accumulator. Reached
   // only if the whole chunk scanned without aborting, so `acc` never holds a
   // half-scanned chunk. ----
@@ -654,6 +654,39 @@ export async function scanHistory(
   }
 
   return acc;
+}
+
+/** Look up the collection and ring of each not-yet-attributed key: Members.Members is
+ *  keyed (collection, key), so one point read per subscribed collection and key,
+ *  batched 64 keys per request. Unknown keys (removed since) stay unattributed. */
+async function resolveMembers(
+  people: ChainConn<PeopleApi, PeopleFeatures>,
+  acc: HistoryAcc,
+  keys: string[],
+  signal: AbortSignal,
+): Promise<void> {
+  const todo = [...new Set(keys)].filter((k) => !acc.memberRing.has(k));
+  if (!todo.length || !acc.subscribed.size) return;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const q: any = people.client.getUnsafeApi().query;
+  const cols = [...acc.subscribed];
+  try {
+    for (let i = 0; i < todo.length; i += 64) {
+      if (signal.aborted) throw new DOMException("aborted", "AbortError");
+      const batch = todo.slice(i, i + 64);
+      const args = batch.flatMap((k) => cols.map((c) => [FixedSizeBinary.fromHex(c), FixedSizeBinary.fromHex(k)]));
+      const vals: Array<{ type: string; value?: { ring_index: number } } | undefined> = await q.Members.Members.getValues(args, { at: "finalized" });
+      batch.forEach((k, bi) => {
+        cols.forEach((c, ci) => {
+          const pos = vals[bi * cols.length + ci];
+          if (pos) acc.memberRing.set(k, { identifier: c, ringIndex: pos.type === "Included" && pos.value ? Number(pos.value.ring_index) : null });
+        });
+      });
+    }
+  } catch (err) {
+    if ((err as Error).name === "AbortError") throw err;
+    acc.notes = dedupeNotes([...acc.notes, `Could not look up some members' rings: ${(err as Error).message}`]);
+  }
 }
 
 /** Sort by block ascending and keep only the points where the revision increases. */

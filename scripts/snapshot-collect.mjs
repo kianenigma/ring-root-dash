@@ -141,18 +141,23 @@ const num = (v) => (typeof v === "bigint" ? Number(v) : v);
 // connections
 
 export async function openChains({ peopleWs = DEFAULT_PEOPLE_WS, ahWs = DEFAULT_AH_WS, bulletinWs = DEFAULT_BULLETIN_WS } = {}) {
-  const people = createClient(getWsProvider(peopleWs));
-  const ah = createClient(getWsProvider(ahWs));
+  // Every request and byte is counted (SNAPSHOT_METER=1 logs the totals per run).
+  const pMeter = { requests: 0, bytesOut: 0, messagesIn: 0, bytesIn: 0 };
+  const aMeter = { requests: 0, bytesOut: 0, messagesIn: 0, bytesIn: 0 };
+  const people = createClient(meteredProvider(getWsProvider(peopleWs), pMeter));
+  const ah = createClient(meteredProvider(getWsProvider(ahWs), aMeter));
   const chains = {
-    people: { client: people, api: people.getUnsafeApi(), ws: peopleWs },
-    ah: { client: ah, api: ah.getUnsafeApi(), ws: ahWs },
+    people: { client: people, api: people.getUnsafeApi(), ws: peopleWs, meter: pMeter },
+    ah: { client: ah, api: ah.getUnsafeApi(), ws: ahWs, meter: aMeter },
     close() {
       people.destroy();
       ah.destroy();
     },
   };
   try {
-    const exp = expectedGenesis();
+    // SNAPSHOT_ANY_CHAIN=1 skips the genesis check: only for measuring the collector
+    // against another network (e.g. paseo-next); never for publishing.
+    const exp = process.env.SNAPSHOT_ANY_CHAIN ? {} : expectedGenesis();
     const [pg, ag] = await Promise.all([
       read("people genesis", () => people._request("chain_getBlockHash", [0])),
       read("ah genesis", () => ah._request("chain_getBlockHash", [0])),
@@ -378,6 +383,42 @@ export async function timestampAt(chain, hash) {
 // Only what a v2 row stores is read (see BACKEND.md › Row schema): what the Trends
 // page and the Overview sparkline chart, plus block identity for debugging.
 
+// Cost: the People row no longer reads any map with one entry per person or per coin.
+//   - PeopleLite.LitePeople (one entry per person) -> CounterForLitePeople.
+//   - Members.Root / OnboardingQueue are read per people-family collection (and any
+//     other subscribed one) instead of whole: coinage recycler rings carry no people
+//     and are not charted per ring. Root stays O(people rings), ~2.6 KB per ring.
+//   - Coinage.CoinsByOwner has no counter: its keys are counted first with one capped
+//     state_getKeysPaged; the entries (needed for value per instance) are read only
+//     when there are fewer than KEY_CAP, otherwise the coins-held fields are omitted.
+// Members.Collections / RingKeysStatus are O(rings) with small values and stay
+// whole-map reads (RingKeysStatus gives the recycler "loaded" counts).
+
+/** A map without a counter is enumerated only if it has fewer keys than this. */
+export const KEY_CAP = 1000;
+
+/**
+ * Count the keys under a storage prefix with one state_getKeysPaged of `cap` keys
+ * (nodes serve at most 1000 per call). Returns the count, or null when it reaches
+ * `cap` (or the node refuses the legacy call): bounded whatever the map's size.
+ */
+async function countKeys(chain, label, entry, hash, cap = KEY_CAP) {
+  let prefix;
+  try {
+    prefix = await entry.getKey();
+  } catch {
+    return ABSENT; // the runtime has no such entry
+  }
+  try {
+    const keys = await read(label, () => chain.client._request("state_getKeysPaged", [prefix, cap, null, hash]));
+    if (!present(keys)) return ABSENT;
+    return keys.length >= cap ? null : keys.length;
+  } catch (e) {
+    console.error(`${label}: key count failed (${e.message}); field omitted`);
+    return null;
+  }
+}
+
 async function readPeople(chain, hash) {
   const q = chain.api.query;
   const at = { at: hash };
@@ -388,15 +429,13 @@ async function readPeople(chain, hash) {
     lru,
     collections,
     ringStatus,
-    roots,
-    queue,
     fullKeys,
     litePeople,
     sealedSeq,
     subscribers,
     subscribedCols,
     instances,
-    coins,
+    coinKeys,
     unloaded,
     destroyed,
     assetMeta,
@@ -405,18 +444,34 @@ async function readPeople(chain, hash) {
     r("System.LastRuntimeUpgrade", () => q.System.LastRuntimeUpgrade.getValue(at)),
     r("Members.Collections", () => q.Members.Collections.getEntries(at)),
     r("Members.RingKeysStatus", () => q.Members.RingKeysStatus.getEntries(at)),
-    r("Members.Root", () => q.Members.Root.getEntries(at)),
-    r("Members.OnboardingQueue", () => q.Members.OnboardingQueue.getEntries(at)),
     r("People.CounterForKeys", () => q.People.CounterForKeys.getValue(at)),
-    r("PeopleLite.LitePeople", () => q.PeopleLite.LitePeople.getEntries(at)),
+    r("PeopleLite.CounterForLitePeople", () => q.PeopleLite.CounterForLitePeople.getValue(at)),
     r("MembersNotifier.SealedBatchSequence", () => q.MembersNotifier.SealedBatchSequence.getValue(at)),
     r("MembersNotifier.Subscribers", () => q.MembersNotifier.Subscribers.getEntries(at)),
     r("MembersNotifier.SubscribedCollections", () => q.MembersNotifier.SubscribedCollections.getEntries(at)),
     r("Coinage.Instances", () => q.Coinage.Instances.getEntries(at)),
-    r("Coinage.CoinsByOwner", () => q.Coinage.CoinsByOwner.getEntries(at)),
+    countKeys(chain, "People Coinage.CoinsByOwner", q.Coinage.CoinsByOwner, hash),
     r("Coinage.RecyclersUnloadedCount", () => q.Coinage.RecyclersUnloadedCount.getEntries(at)),
     r("Coinage.TotalValueOfDestroyedCoins", () => q.Coinage.TotalValueOfDestroyedCoins.getEntries(at)),
     r("Assets.Metadata", () => q.Assets.Metadata.getEntries(at)),
+  ]);
+  const kind = (hex) => (hex.startsWith(RECYCLER_PREFIX) ? "rec" : hex.startsWith(PAIDTKN_PREFIX) ? "tkn" : "col");
+  // People-family collections (plus any other subscribed one, for the lag figure).
+  const subscribed = new Set();
+  if (present(subscribedCols)) for (const e of subscribedCols) subscribed.add(hexOf(e.keyArgs[0]));
+  if (subscribed.size === 0 && present(subscribers))
+    for (const e of subscribers) for (const [id] of e.value.collections ?? []) subscribed.add(hexOf(id));
+  const peopleCols = present(collections)
+    ? collections.map((e) => e.keyArgs[0]).filter((k) => kind(hexOf(k)) === "col" || subscribed.has(hexOf(k)))
+    : [];
+  const perCol = (label, fn) =>
+    present(collections)
+      ? Promise.all(peopleCols.map((k) => r(label, () => fn(k)))).then((xs) => (xs.some((x) => !present(x)) ? ABSENT : xs.flat()))
+      : ABSENT;
+  const [roots, queue, coins] = await Promise.all([
+    perCol("Members.Root", (k) => q.Members.Root.getEntries(k, at)),
+    perCol("Members.OnboardingQueue", (k) => q.Members.OnboardingQueue.getEntries(k, at)),
+    typeof coinKeys === "number" ? r("Coinage.CoinsByOwner", () => q.Coinage.CoinsByOwner.getEntries(at)) : ABSENT,
   ]);
   if (!present(ts)) throw new Error("People Timestamp.Now missing");
 
@@ -428,7 +483,6 @@ async function readPeople(chain, hash) {
   const col = {}; // label -> stats (people-family collections only)
   const recyclers = new Map(); // `${inst}:${exp}` -> { inst, exp, loaded }
   const labelOf = new Map(); // hex -> label
-  const kind = (hex) => (hex.startsWith(RECYCLER_PREFIX) ? "rec" : hex.startsWith(PAIDTKN_PREFIX) ? "tkn" : "col");
   const colOf = (hex) => {
     let l = labelOf.get(hex);
     if (l === undefined) {
@@ -489,15 +543,11 @@ async function readPeople(chain, hash) {
   // ---- People / PeopleLite registries.
   const ppl = {};
   if (present(fullKeys)) ppl.full = num(fullKeys);
-  if (present(litePeople)) ppl.lite = litePeople.length;
+  if (present(litePeople)) ppl.lite = num(litePeople);
   if (Object.keys(ppl).length) out.ppl = ppl;
 
   // ---- MembersNotifier.
   if (present(sealedSeq)) out.notif = { seq: num(sealedSeq) };
-  const subscribed = new Set();
-  if (present(subscribedCols)) for (const e of subscribedCols) subscribed.add(hexOf(e.keyArgs[0]));
-  if (subscribed.size === 0 && present(subscribers))
-    for (const e of subscribers) for (const [id] of e.value.collections ?? []) subscribed.add(hexOf(id));
 
   // ---- Coinage: per instance, totals only (coin counts and values, in asset base units).
   if (present(instances)) {
@@ -530,9 +580,10 @@ async function readPeople(chain, hash) {
       const meta = metaByLoc.get(stableJson(e.value.asset_id));
       inst[id] = {
         ...(meta ? { sym: meta.sym, dec: meta.dec } : {}),
-        coins: 0, // circulating coins (CoinsByOwner)
+        // Circulating coins (CoinsByOwner) and their value in asset base units; left
+        // out when CoinsByOwner has more than KEY_CAP keys.
+        ...(present(coins) ? { coins: 0, coinVal: 0 } : {}),
         rec: 0, // coins held in recyclers (loaded − unloaded)
-        coinVal: 0, // value of circulating coins, asset base units
         recVal: 0, // value held in recyclers, asset base units
         burnt: num(destroyedBy.get(id) ?? 0n),
       };
@@ -576,13 +627,17 @@ async function readAh(chain, hash) {
     r("MembersSubscriber.ProcessingState", () => q.MembersSubscriber.ProcessingState.getValue(at)),
     r("MembersSubscriber.CurrentGeneration", () => q.MembersSubscriber.CurrentGeneration.getValue(at)),
     r("MembersSubscriber.RingCollectionStates", () => q.MembersSubscriber.RingCollectionStates.getEntries(at)),
-    r("Pgas.ClaimedGasAliases", () => q.Pgas.ClaimedGasAliases.getEntries(at)),
+    // No counter: count keys up to KEY_CAP (keys only, no values); omitted above it.
+    countKeys(chain, "AH Pgas.ClaimedGasAliases", q.Pgas.ClaimedGasAliases, hash),
   ]);
   if (!present(ts)) throw new Error("AH Timestamp.Now missing");
-  // RingRoots is keyed [generation, collection, ring]; only the current generation is live.
+  // RingRoots is keyed [generation, collection, ring]; only the current generation is
+  // live, and only the collections AH tracks (RingCollectionStates) are read.
   const roots =
-    present(generation) && generation !== undefined
-      ? await r("MembersSubscriber.RingRoots", () => q.MembersSubscriber.RingRoots.getEntries(generation, at))
+    present(generation) && generation !== undefined && present(states)
+      ? await Promise.all(
+          states.map((e) => r("MembersSubscriber.RingRoots", () => q.MembersSubscriber.RingRoots.getEntries(generation, e.keyArgs[0], at))),
+        ).then((xs) => (xs.some((x) => !present(x)) ? ABSENT : xs.flat()))
       : ABSENT;
 
   const out = { block: { ts: Number(ts), spec: present(lru) && lru ? lru.spec_version : undefined } };
@@ -597,7 +652,7 @@ async function readAh(chain, hash) {
       }
     out.sub = sub;
   }
-  if (present(pgas)) out.ext = { pgas: pgas.length };
+  if (present(pgas) && pgas !== null) out.ext = { pgas };
   return { out, ahRev, hasRoots: present(roots) };
 }
 

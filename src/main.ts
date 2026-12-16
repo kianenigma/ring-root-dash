@@ -7,7 +7,8 @@
 //   - "coinage": Coinage pallet state (live) + a recent-events window that is
 //     scanned only once the page is first opened;
 //   - "live" (Ring propagation): ring-root state on People and Asset Hub, live;
-//   - "history" (Propagation history): accurate full-block scan, auto-starts on connect;
+//   - "history" (Propagation history): accurate full-block scan, started only when the
+//     page is opened (or a "Load older" button is pressed) — never in the background;
 //   - "bulletin": the Bulletin chain (file store), over its own optional connection;
 //   - "stats": summit-only usage stats.
 //
@@ -66,7 +67,9 @@ import {
   blocksForWindow,
   type CoinageEventsWindow,
   type CoinageLive,
+  type CoinageSummary,
   fetchCoinage,
+  fetchCoinageSummary,
   peopleBlockTime,
   scanCoinageEvents,
 } from "./coinage";
@@ -93,7 +96,15 @@ import { type BulletinView, peekKey, type PeekState, renderBulletin } from "./bu
 import { bulletinBuckets } from "./trends";
 import type { SnapshotRow } from "./snapshots";
 import { fetchSnapshotIndex, fetchSnapshotsDetailed, SnapshotsUnavailableError } from "./snapshots";
-import { buildTrends, type GrowthSummary, growthSummary, type RangeKey, rangesFor } from "./trends";
+import {
+  buildTrends,
+  type GrowthSummary,
+  growthSummary,
+  type RangeKey,
+  rangesFor,
+  type RecentActivity,
+  recentActivity,
+} from "./trends";
 import {
   closeTrendFullscreen,
   drawTrendCharts,
@@ -165,8 +176,9 @@ interface AppState {
   peopleBusy: boolean;
   ahBusy: boolean;
   historyAbort: AbortController | null;
-  /** Whether history has been auto-started for the current connection. */
-  historyAutoStarted: boolean;
+  /** Whether the first history load has run for the current connection (it starts
+   *  when the Propagation history page is first opened). */
+  historyStarted: boolean;
   /** Summit usage stats (summit network only). */
   stats: StatsState | null;
   statsResult: StatsResult | null;
@@ -176,9 +188,20 @@ interface AppState {
   statsAutoStarted: boolean;
   /** Throttle for incremental stats syncs triggered by finalized blocks. */
   statsLastSync: number;
-  /** Overview-only reads (chain vitals, people counts); null until the first read. */
+  /** Overview reads (counters, filling rings, vitals; all O(1)); null until the first read. */
   overview: OverviewExtras | null;
   overviewBusy: boolean;
+  /** Coins waiting in recyclers, for the Overview (re-read every few minutes). */
+  coinageSummary: CoinageSummary | null;
+  coinageSummaryBusy: boolean;
+  /** Ring propagation page reads (whole ring tables): when they were last started. */
+  peopleLastMs: number;
+  ahLastMs: number;
+  /** Latest finalized heads seen on each subscription (status line). */
+  headP: number | null;
+  headA: number | null;
+  /** Asset Hub's own parachain id (ParachainInfo), to name it among notifier subscribers. */
+  ahParaId: number | null;
   /** Coinage pallet state (feeds the Coinage page and the Overview's Coinage figures). */
   coinage: CoinageLive | null;
   coinageBusy: boolean;
@@ -200,6 +223,8 @@ interface AppState {
   trends: TrendsView;
   /** Overview hero growth (people joined) from the last 30 days of snapshots. */
   growth: GrowthSummary | null;
+  /** Overview "Recent activity" (last day / week) from the same snapshots. */
+  activity: RecentActivity | null;
   /** Per-table collapse/filter state, keyed by table id; survives live re-renders. */
   tableUi: Map<string, { collapsed: boolean; filter: string }>;
   /** Colour theme preference (persisted); "system" follows the OS. */
@@ -217,7 +242,7 @@ const state: AppState = {
   peopleBusy: false,
   ahBusy: false,
   historyAbort: null,
-  historyAutoStarted: false,
+  historyStarted: false,
   stats: null,
   statsResult: null,
   statsBusy: false,
@@ -226,6 +251,13 @@ const state: AppState = {
   statsLastSync: 0,
   overview: null,
   overviewBusy: false,
+  coinageSummary: null,
+  coinageSummaryBusy: false,
+  peopleLastMs: 0,
+  ahLastMs: 0,
+  headP: null,
+  headA: null,
+  ahParaId: null,
   coinage: null,
   coinageBusy: false,
   coinageLastMs: 0,
@@ -239,6 +271,7 @@ const state: AppState = {
   snapRows: null,
   trends: { range: "all", ranges: rangesFor(30), status: "idle", result: null, model: null, error: null, nowMs: Date.now(), repo: null },
   growth: null,
+  activity: null,
   tableUi: new Map(),
   theme: loadTheme(),
 };
@@ -258,9 +291,9 @@ const THEME_OPTIONS: Array<{ value: ThemePref; label: string; icon: string; titl
 
 /** One-line page intros, shown under each page title. */
 const PAGE_HEADS: Record<string, { title: string; lede: string }> = {
-  coinage: { title: "Coinage", lede: "Anonymous cash on the People chain: instances, denominations, recyclers, unload tokens and recent events. Live." },
-  live: { title: "Ring propagation", lede: "Ring roots on People and what Asset Hub has received, re-read on every finalized block, and what is still in transit." },
-  history: { title: "Propagation history", lede: "Every block in the window, both chains: register → ring built (People) → received (Asset Hub), with timings." },
+  coinage: { title: "Coinage", lede: "Anonymous cash on the People chain: instances, denominations, recyclers, unload tokens and recent events. Re-read every 30 seconds while this page is open." },
+  live: { title: "Ring propagation", lede: "Every ring root on People and what Asset Hub has received, and what is still in transit. Re-read every 30 seconds while this page is open (the Overview checks the filling rings on every block)." },
+  history: { title: "Propagation history", lede: "Every block in the window, both chains: register → ring built (People) → received (Asset Hub), with timings. Scanned only on request: opening this page loads the last 10 minutes." },
   stats: { title: "Summit stats", lede: "Usage statistics accumulated from the summit start to the chain tip. Summit network only." },
 };
 
@@ -304,6 +337,8 @@ function shell(): string {
       <label class="ep ep-ah" title="Asset Hub chain RPC (members-subscriber). Ring roots are received here."><span class="ep-name"><i></i>Asset Hub RPC</span><input id="ep-ah" value="${escapeHtml(state.endpoints.assetHub)}" placeholder="wss://…" spellcheck="false" /></label>
       <label class="ep ep-bulletin" title="Bulletin chain RPC (optional). Feeds only the Bulletin page and its Overview tiles; leave empty to skip. If it is unreachable, the other pages are unaffected."><span class="ep-name"><i></i>Bulletin RPC <small>optional</small></span><input id="ep-bulletin" value="${escapeHtml(state.endpoints.bulletin ?? "")}" placeholder="wss://… (empty = off)" spellcheck="false" /></label>
       <button id="connect" title="Connect to both endpoints and start live subscriptions. Pages then update on every finalized block — no manual refresh.">Connect</button>
+      <p class="drawer-note" id="rpc-meter" title="Every JSON-RPC request and byte this tab has exchanged with each endpoint since it connected (including subscriptions and the runtime metadata download). Only the open page reads storage.">RPC use this session: not connected</p>
+      <p class="drawer-note hidden" id="runtime-chip"></p>
     </div>
   </header>
   <div class="tabbar">
@@ -318,7 +353,6 @@ function shell(): string {
         <button class="tab hidden" data-page="stats" id="stats-tab" title="Summit usage statistics, accumulated from the start of the summit (2026-06-18 09:00 CET) to the chain tip. Summit network only.">Stats</button>
       </nav>
       <div class="tabbar-status">
-        <div id="runtime-chip" class="runtime-chip hidden"></div>
         <div id="status" class="status"></div>
       </div>
     </div>
@@ -349,7 +383,7 @@ function shell(): string {
     <div id="history-page" class="page hidden">
       ${pageHead("history")}
       <div class="hist-toolbar">
-        <span class="hist-load-label" title="Each button scans that much more history, going further into the past, and keeps what's already loaded (appended below). The most recent 1h auto-loads on connect. Every block in the range is read on both chains (accurate, not fast).">Load older</span>
+        <span class="hist-load-label" title="Each button scans that much more history, going further into the past, and keeps what's already loaded. Opening this page loads the last 10 minutes; nothing is scanned before you open it. Every block in the range is read on both chains (accurate, not fast); blocks already in the local cache are replayed without a network read.">Load older</span>
         <span class="btn-group">
         <button class="load-history" data-window="60000" title="Scan 1 more minute of older history.">+1m</button>
         <button class="load-history" data-window="600000" title="Scan 10 more minutes of older history.">+10m</button>
@@ -438,8 +472,27 @@ function setRuntimeChip(conns: Connections | null): void {
     return;
   }
   el.classList.remove("hidden");
-  el.title = `This People runtime (${conns.people.features.family}) does not include ${absent.join(", ")}. Sections that read them are unavailable, not broken.`;
-  el.textContent = `not on this runtime: ${absent.join(", ")}`;
+  el.title = "These pallets exist only on the paseo-next runtime. Nothing on these pages reads them on this network; they are listed for completeness.";
+  el.textContent = `Runtime: ${conns.people.features.family}; ${absent.join(", ")} are not deployed here (expected on Polkadot).`;
+}
+
+function fmtKB(b: number): string {
+  return b < 1_000_000 ? `${Math.round(b / 1000)} kB` : `${(b / 1_000_000).toFixed(1)} MB`;
+}
+
+/** The drawer's running total of RPC traffic per endpoint (refreshed with the status). */
+function renderMeter(): void {
+  const el = document.querySelector<HTMLElement>("#rpc-meter");
+  if (!el || !state.conns) return;
+  const part = (name: string, m: { requests: number; bytesIn: number } | null | undefined) =>
+    m ? `${name} ${m.requests.toLocaleString("en-US")} requests · ${fmtKB(m.bytesIn)}` : "";
+  el.textContent = `RPC use this session — ${[
+    part("People", state.conns.people.meter),
+    part("Asset Hub", state.conns.assetHub.meter),
+    part("Bulletin", bulletinConn()?.meter),
+  ]
+    .filter(Boolean)
+    .join(" · ")}`;
 }
 
 /** The header pipeline's link between the two chains: animating while live blocks
@@ -467,24 +520,91 @@ function setProgress(p: Progress | null): void {
   el.textContent = `${p.phase}… ${p.done}/${p.total} (${pct}%) · ${p.events} events`;
 }
 
+// ---------- Deep links ----------
+//
+// The URL hash is `#<page>[/<section>][?net=<preset>&range=<trends range>]`, e.g.
+// `#trends?net=polkadot&range=7d` or `#overview/chains?net=paseo-next`, so a view can
+// be shared. Old links (`#live`, `#history`, plain `#trends`) still work; a link
+// without `net` keeps whatever network this browser last used.
+
+interface HashState {
+  page: AppState["page"];
+  section: string | null;
+  params: URLSearchParams;
+}
+
+function parseHash(): HashState {
+  const raw = location.hash.replace(/^#/, "");
+  const [path, query = ""] = raw.split("?");
+  const [h, section = null] = path.split("/");
+  const params = new URLSearchParams(query);
+  const page: AppState["page"] =
+    h === "trends" || h === "coinage" || h === "bulletin" || h === "live" || h === "history"
+      ? h
+      : h === "stats" && isSummit(state.endpoints)
+        ? "stats"
+        : "overview";
+  return { page, section, params };
+}
+
 /** The active tab, read from the URL hash (so a reload restores it). */
 function pageFromHash(): AppState["page"] {
-  const h = location.hash.replace(/^#/, "");
-  if (h === "trends" || h === "coinage" || h === "bulletin" || h === "live" || h === "history") return h;
-  if (h === "stats" && isSummit(state.endpoints)) return "stats";
-  return "overview";
+  return parseHash().page;
+}
+
+/** Rewrite the hash for the current view (no history entry): page, network, and the
+ *  Trends range when on Trends. Keeps a section anchor only when asked to. */
+function writeHash(section: string | null = null): void {
+  const params = new URLSearchParams();
+  const preset = presetFor(state.endpoints);
+  if (preset) params.set("net", preset.name);
+  if (state.page === "trends") params.set("range", state.trends.range);
+  const q = params.toString();
+  const h = `#${state.page}${section ? `/${section}` : ""}${q ? `?${q}` : ""}`;
+  if (location.hash !== h) history.replaceState(null, "", h);
+  const titles: Record<AppState["page"], string> = {
+    overview: "Overview",
+    trends: "Trends",
+    coinage: "Coinage",
+    bulletin: "Bulletin",
+    live: "Ring propagation",
+    history: "Propagation history",
+    stats: "Summit stats",
+  };
+  document.title = `${titles[state.page]} · Polkadot People${preset && preset.name !== "polkadot" ? ` (${preset.name})` : ""}`;
+}
+
+/** Apply a `net=` deep link: switch to that preset (and connect) when it differs. */
+function applyNetParam(params: URLSearchParams, connectNow: boolean): void {
+  const preset = PRESETS.find((p) => p.name === params.get("net"));
+  if (!preset || presetFor(state.endpoints)?.name === preset.name) return;
+  state.endpoints = { people: preset.people, assetHub: preset.assetHub, bulletin: preset.bulletin ?? "" };
+  document.querySelector<HTMLInputElement>("#ep-people")!.value = preset.people;
+  document.querySelector<HTMLInputElement>("#ep-ah")!.value = preset.assetHub;
+  document.querySelector<HTMLInputElement>("#ep-bulletin")!.value = preset.bulletin ?? "";
+  document.querySelector<HTMLSelectElement>("#preset")!.value = preset.name;
+  if (connectNow) void doConnect();
 }
 
 function setPage(page: AppState["page"]): void {
   state.page = page;
   for (const pg of ["overview", "trends", "coinage", "bulletin", "live", "history", "stats"] as const)
     document.querySelector(`#${pg}-page`)!.classList.toggle("hidden", pg !== page);
-  for (const t of document.querySelectorAll<HTMLElement>(".tab"))
-    t.classList.toggle("active", t.getAttribute("data-page") === page);
-  // Reflect the tab in the URL (no history entry) so reloading restores it.
-  if (location.hash !== `#${page}`) history.replaceState(null, "", `#${page}`);
+  for (const t of document.querySelectorAll<HTMLElement>(".tab")) {
+    const on = t.getAttribute("data-page") === page;
+    t.classList.toggle("active", on);
+    if (on) t.setAttribute("aria-current", "page");
+    else t.removeAttribute("aria-current");
+  }
+  // Reflect the tab (and network) in the URL (no history entry) so reloading restores it.
+  writeHash();
   // Chart.js can't measure the canvas while its tab is hidden; fix up on reveal.
-  if (page === "history") resizeTimingChart();
+  if (page === "history") {
+    resizeTimingChart();
+    startHistory();
+  }
+  // Bring the newly visible page's live figures up to date straight away.
+  if (state.conns) refreshForPage(state.conns, true);
   if (page === "stats") redrawStatsCharts();
   // Overview / Coinage only re-render while visible, so bring them up to date on reveal.
   if (page === "overview") renderOverviewSection();
@@ -514,7 +634,7 @@ function renderPeople(): void {
   if (searchFocusedIn("#people")) return;
   if (state.people) {
     const el = document.querySelector("#people")!;
-    el.innerHTML = renderPeopleLive(state.people, papiConsoleUrl(state.endpoints.people));
+    el.innerHTML = renderPeopleLive(state.people, papiConsoleUrl(state.endpoints.people), state.ahParaId);
     applyTables(el);
   }
   renderInTransitIfReady();
@@ -579,14 +699,15 @@ function applyTables(root: ParentNode): void {
 }
 
 function liveStatus(): void {
-  const p = state.people ? `People #${state.people.finalized}` : "People …";
-  const a = state.assetHub ? `AH #${state.assetHub.finalized}` : "AH …";
+  const p = state.headP !== null ? `People #${state.headP.toLocaleString("en-US")}` : "People …";
+  const a = state.headA !== null ? `AH #${state.headA.toLocaleString("en-US")}` : "AH …";
   setStatus(`Live · ${p} · ${a} · ${new Date().toLocaleTimeString(undefined, { hour12: false })}`, "ok");
   // One heartbeat on the status dot per update (restart the CSS animation).
   const el = document.querySelector<HTMLDivElement>("#status")!;
   void el.offsetWidth;
   el.classList.add("beat");
   setLink("live");
+  renderMeter();
 }
 
 function renderHistorySection(): void {
@@ -598,8 +719,6 @@ function renderHistorySection(): void {
   // The chart is a canvas hydrated by Chart.js, so it must be (re)drawn after the
   // panel's innerHTML is swapped in (or torn down when there's no history).
   drawTimingChart(el, state.history);
-  // The Overview's "Recent activity" figures are derived from the history scan.
-  renderOverviewSection();
 }
 
 /** Redraw every chart on the page. Chart.js resolves colours from CSS variables once,
@@ -638,6 +757,7 @@ async function loadTrends(range: RangeKey): Promise<void> {
   const t = state.trends;
   t.range = range;
   t.status = "loading";
+  if (state.page === "trends") writeHash();
   renderTrendsSection();
   try {
     // The range options follow the store's retention (index.json); an option that no
@@ -681,10 +801,23 @@ async function loadGrowth(): Promise<void> {
   try {
     const rows = (await fetchSnapshotsDetailed({ ...snapshotBase(), from: Date.now() - 30 * 86_400_000 })).rows;
     state.snapRows = rows;
-    state.growth = growthSummary(rows);
   } catch {
-    state.growth = null;
+    state.snapRows = null;
   }
+  applySnapshotsToOverview();
+}
+
+/** The snapshots describe Polkadot mainnet only, so the Overview uses them (hero
+ *  sparkline and deltas, recent activity, coins held) only on the polkadot preset —
+ *  never as a stand-in for another network's numbers. */
+function snapshotsMatchNetwork(): boolean {
+  return presetFor(state.endpoints)?.name === "polkadot";
+}
+
+function applySnapshotsToOverview(): void {
+  const rows = snapshotsMatchNetwork() ? state.snapRows : null;
+  state.growth = rows ? growthSummary(rows) : null;
+  state.activity = rows ? recentActivity(rows) : null;
   renderOverviewSection();
   renderBulletinSection();
 }
@@ -858,26 +991,28 @@ function maybeSyncStatsLive(): void {
 function renderOverviewSection(): void {
   if (state.page !== "overview") return;
   if (searchFocusedIn("#overview-page")) return;
-  if (!state.conns && !state.people && !state.assetHub && !state.growth) return;
+  if (!state.conns && !state.overview && !state.growth) return;
   const el = document.querySelector("#overview-root")!;
+  const rows = snapshotsMatchNetwork() ? state.snapRows : null;
   el.innerHTML = renderOverview({
-    people: state.people,
-    assetHub: state.assetHub,
     extras: state.overview,
-    coinage: state.coinage,
-    history: state.history,
+    coinage: state.coinageSummary,
     growth: state.growth,
+    activity: state.activity,
+    latestRow: rows && rows.length ? rows[rows.length - 1] : null,
     bulletin: state.bul.link.status === "ready" ? { chain: state.bul.chain, buckets: bulletinSnapBuckets() } : null,
+    bulletinLink: state.bul.link.status,
+    endpoints: state.endpoints,
     nowMs: Date.now(),
   });
   applyTables(el);
 }
 
-/** Re-read the Overview-only figures (vitals every time; people counts throttled). */
+/** Re-read the Overview's figures: a fixed handful of O(1) reads per chain. */
 function refreshOverview(conns: Connections): void {
   if (state.overviewBusy) return;
   state.overviewBusy = true;
-  fetchOverviewExtras(conns, state.overview?.counts ?? null)
+  fetchOverviewExtras(conns)
     .then((x) => {
       if (state.conns !== conns) return; // reconnected meanwhile
       state.overview = x;
@@ -889,12 +1024,33 @@ function refreshOverview(conns: Connections): void {
     });
 }
 
+/** Overview Coinage figure (coins waiting in recyclers), every few minutes. */
+function refreshCoinageSummary(conns: Connections): void {
+  const last = state.coinageSummary?.readAtMs ?? 0;
+  if (state.coinageSummaryBusy || Date.now() - last < COINAGE_SUMMARY_REFRESH_MS) return;
+  state.coinageSummaryBusy = true;
+  fetchCoinageSummary(conns.people)
+    .then((c) => {
+      if (state.conns !== conns) return;
+      state.coinageSummary = c;
+      renderOverviewSection();
+    })
+    .catch((e) => setStatus(`Coinage read failed: ${(e as Error).message}`, "bad"))
+    .finally(() => {
+      state.coinageSummaryBusy = false;
+    });
+}
+
 // ---------- Coinage page ----------
 
-/** Coinage state is re-read at most this often (it iterates a few hundred entries). */
-const COINAGE_REFRESH_MS = 6_000;
-/** Default recent-events window, and the chunk size the scan renders progressively in. */
-const COINAGE_EVENTS_WINDOW_MS = 6 * 3_600_000;
+/** Coinage page state is re-read at most this often, and only while the page is open
+ *  (it reads every recycler ring and, when there are few, every coin). */
+const COINAGE_REFRESH_MS = 30_000;
+/** The Overview's coins-waiting figure is re-read at most this often. */
+const COINAGE_SUMMARY_REFRESH_MS = 5 * 60_000;
+/** Default recent-events window (scanned when the Coinage page is first opened), and the
+ *  chunk size the scan renders progressively in. +1h / +6h extend it on request. */
+const COINAGE_EVENTS_WINDOW_MS = 3_600_000;
 const COINAGE_EVENTS_CHUNK = 600;
 
 function renderCoinageSection(): void {
@@ -929,13 +1085,13 @@ function renderCoinageEventsSection(): void {
 function refreshCoinage(conns: Connections): void {
   if (state.coinageBusy || Date.now() - state.coinageLastMs < COINAGE_REFRESH_MS) return;
   state.coinageBusy = true;
+  state.coinageLastMs = Date.now();
   fetchCoinage(conns.people, conns.assetHub)
     .then((c) => {
       if (state.conns !== conns) return;
       state.coinage = c;
       state.coinageLastMs = Date.now();
       renderCoinageSection();
-      renderOverviewSection();
       void extendCoinageEventsToTip(conns, c.finalized);
     })
     .catch((e) => setStatus(`Coinage read failed: ${(e as Error).message}`, "bad"))
@@ -1079,62 +1235,97 @@ function teardownSubs(): void {
   state.subs = [];
 }
 
-/** Subscribe to each chain's finalized block and re-read storage on every block. */
+/** Ring propagation reads whole ring tables (every ring of every collection), so they
+ *  run only while that page is open, and at most this often. */
+const RING_TABLES_REFRESH_MS = 30_000;
+
+function refreshPeopleTables(conns: Connections, force = false): void {
+  if (state.peopleBusy || (!force && Date.now() - state.peopleLastMs < RING_TABLES_REFRESH_MS)) return;
+  state.peopleBusy = true;
+  state.peopleLastMs = Date.now();
+  fetchPeopleLive(conns.people)
+    .then((p) => {
+      if (state.conns !== conns) return;
+      state.people = p;
+      renderPeople();
+    })
+    .catch((e) => {
+      setLink("down");
+      setStatus(`People read failed: ${(e as Error).message}`, "bad");
+    })
+    .finally(() => {
+      state.peopleBusy = false;
+    });
+}
+
+function refreshAhTables(conns: Connections, force = false): void {
+  if (state.ahBusy || (!force && Date.now() - state.ahLastMs < RING_TABLES_REFRESH_MS)) return;
+  state.ahBusy = true;
+  state.ahLastMs = Date.now();
+  fetchAhLive(conns.assetHub)
+    .then((a) => {
+      if (state.conns !== conns) return;
+      state.assetHub = a;
+      renderAh();
+    })
+    .catch((e) => {
+      setLink("down");
+      setStatus(`AH read failed: ${(e as Error).message}`, "bad");
+    })
+    .finally(() => {
+      state.ahBusy = false;
+    });
+}
+
+/**
+ * Do the reads the visible page needs. Nothing is read for a page that is not on
+ * screen: the Overview's O(1) figures follow every People block, the Ring propagation
+ * tables every RING_TABLES_REFRESH_MS, the Coinage page every COINAGE_REFRESH_MS.
+ */
+function refreshForPage(conns: Connections, force = false): void {
+  switch (state.page) {
+    case "overview":
+      refreshOverview(conns);
+      refreshCoinageSummary(conns);
+      break;
+    case "live":
+      refreshPeopleTables(conns, force);
+      refreshAhTables(conns, force);
+      break;
+    case "coinage":
+      if (force) state.coinageLastMs = 0;
+      refreshCoinage(conns);
+      break;
+    default:
+      break;
+  }
+}
+
+/** Follow each chain's finalized head; every new People block triggers the visible
+ *  page's reads (Asset Hub is read in the same pass, at its own finalized head). */
 function startLiveSubscriptions(conns: Connections): void {
   const peopleSub = conns.people.client.finalizedBlock$.subscribe({
-    next: () => {
-      if (state.peopleBusy) return;
-      state.peopleBusy = true;
-      refreshOverview(conns);
-      refreshCoinage(conns);
-      fetchPeopleLive(conns.people)
-        .then((p) => {
-          state.people = p;
-          renderPeople();
-          renderOverviewSection();
-          liveStatus();
-          maybeSyncStatsLive();
-        })
-        .catch((e) => {
-          setLink("down");
-          setStatus(`People read failed: ${(e as Error).message}`, "bad");
-        })
-        .finally(() => {
-          state.peopleBusy = false;
-        });
+    next: (b) => {
+      state.headP = b.number;
+      liveStatus();
+      refreshForPage(conns);
+      maybeSyncStatsLive();
     },
     error: (e) => {
       setLink("down");
       setStatus(`People subscription error: ${(e as Error).message}`, "bad");
     },
   });
-
   const ahSub = conns.assetHub.client.finalizedBlock$.subscribe({
-    next: () => {
-      if (state.ahBusy) return;
-      state.ahBusy = true;
-      fetchAhLive(conns.assetHub)
-        .then((a) => {
-          state.assetHub = a;
-          renderAh();
-          renderOverviewSection();
-          liveStatus();
-          maybeSyncStatsLive();
-        })
-        .catch((e) => {
-          setLink("down");
-          setStatus(`AH read failed: ${(e as Error).message}`, "bad");
-        })
-        .finally(() => {
-          state.ahBusy = false;
-        });
+    next: (b) => {
+      state.headA = b.number;
+      liveStatus();
     },
     error: (e) => {
       setLink("down");
       setStatus(`AH subscription error: ${(e as Error).message}`, "bad");
     },
   });
-
   state.subs.push(peopleSub, ahSub);
 }
 
@@ -1148,6 +1339,8 @@ async function doConnect(): Promise<void> {
   }
   state.endpoints = { people, assetHub, bulletin };
   saveEndpoints(state.endpoints);
+  document.querySelector<HTMLSelectElement>("#preset")!.value = presetFor(state.endpoints)?.name ?? "";
+  writeHash();
   // The Bulletin connection is independent: it is not awaited, and its failure only
   // changes the Bulletin page (and hides the Overview's Bulletin tiles).
   void doConnectBulletin(bulletin);
@@ -1170,8 +1363,14 @@ async function doConnect(): Promise<void> {
   state.historyAbort = null;
   state.history = null;
   state.historyAcc = null;
-  state.historyAutoStarted = false;
+  state.historyStarted = false;
   state.overview = null;
+  state.coinageSummary = null;
+  state.peopleLastMs = 0;
+  state.ahLastMs = 0;
+  state.headP = null;
+  state.headA = null;
+  state.ahParaId = null;
   state.coinage = null;
   state.coinageLastMs = 0;
   state.coinageEventsAbort?.abort();
@@ -1201,19 +1400,35 @@ async function doConnect(): Promise<void> {
   try {
     const conns = await connect(state.endpoints);
     state.conns = conns;
+    // Expose the socket meters for measuring (and for the curious, from the console).
+    (window as unknown as { __rpcMeter: unknown }).__rpcMeter = {
+      people: conns.people.meter,
+      assetHub: conns.assetHub.meter,
+      get bulletin() {
+        return bulletinConn()?.meter ?? null;
+      },
+    };
     setRuntimeChip(conns);
     void readPeopleBulletinInfo(conns);
+    // One O(1) read: lets the notifier's subscriber list say "Asset Hub" on any network.
+    void (conns.assetHub.client.getUnsafeApi().query.ParachainInfo.ParachainId.getValue() as Promise<number>)
+      .then((id) => {
+        if (state.conns !== conns) return;
+        state.ahParaId = Number(id);
+        if (state.people) renderPeople();
+      })
+      .catch(() => {});
     startLiveSubscriptions(conns);
+    // Reads for the page that is open right now; the rest wait until their page is.
+    refreshForPage(conns, true);
     // Opened straight onto the Coinage page (e.g. a reload on #coinage): start its scan.
     if (state.page === "coinage") {
       renderCoinageSection();
       startCoinageEvents();
     }
-    // Auto-start a 1-hour history scan for this connection (runs in background).
-    if (!state.historyAutoStarted) {
-      state.historyAutoStarted = true;
-      void doLoadHistory(3_600_000);
-    }
+    // Opened straight onto Propagation history: that is an explicit request for it.
+    if (state.page === "history") startHistory();
+    applySnapshotsToOverview();
     // Summit only: auto-start the usage-stats scan (background, progressive).
     if (isSummit(state.endpoints) && !state.statsAutoStarted) {
       state.statsAutoStarted = true;
@@ -1225,6 +1440,18 @@ async function doConnect(): Promise<void> {
     setDrawer(true);
     setStatus(`Connect failed: ${(e as Error).message}`, "bad");
   }
+}
+
+/** The first load when the Propagation history page is opened: the last 10 minutes
+ *  (≈ 100 blocks per chain). Anything older is one "Load older" click away, and
+ *  replays from the local cache when it is there. */
+const HISTORY_FIRST_MS = 600_000;
+
+/** First visit to Propagation history on this connection: load the default window. */
+function startHistory(): void {
+  if (!state.conns || state.historyStarted) return;
+  state.historyStarted = true;
+  void doLoadHistory(HISTORY_FIRST_MS);
 }
 
 /** Progressive-render granularity: a load larger than this is split into chunks of
@@ -1298,24 +1525,15 @@ async function doLoadHistory(windowMs: number): Promise<void> {
       state.historyAcc = acc;
       render(false);
 
-      // Learn the overall target once the head time is known (first load). If a cache
-      // exists, startup stops at the oldest cached extent (chunk 1's pull-down already
-      // reached it) — fill the gap to the tip and stop, per CACHE-2. Otherwise scan the
-      // default window below the head. Must mirror scanHistory's first-load target so
-      // the loop breaks exactly when chunk 1 has reached it.
+      // Learn the overall target once the head time is known (first load): the
+      // requested window below the head, whatever the cache holds (the cache only
+      // replays blocks inside the window, it never widens it).
       if (targetFloorMs === null) {
-        const cachedFloors = [acc.pCachedFromTimeMs, acc.aCachedFromTimeMs].filter(
-          (t): t is number => t != null,
+        const headFloor = Math.min(
+          acc.pHeadTimeMs ?? Number.POSITIVE_INFINITY,
+          acc.aHeadTimeMs ?? Number.POSITIVE_INFINITY,
         );
-        if (cachedFloors.length) {
-          targetFloorMs = Math.min(...cachedFloors);
-        } else {
-          const headFloor = Math.min(
-            acc.pHeadTimeMs ?? Number.POSITIVE_INFINITY,
-            acc.aHeadTimeMs ?? Number.POSITIVE_INFINITY,
-          );
-          targetFloorMs = (Number.isFinite(headFloor) ? headFloor : acc.scanFloorMs) - windowMs;
-        }
+        targetFloorMs = (Number.isFinite(headFloor) ? headFloor : acc.scanFloorMs) - windowMs;
       }
       // Stop early if both chains hit genesis (nothing new scanned), or we/the cache
       // have already covered the requested window.
@@ -1650,7 +1868,9 @@ function wire(): void {
       document.querySelector<HTMLInputElement>("#ep-people")!.value = preset.people;
       document.querySelector<HTMLInputElement>("#ep-ah")!.value = preset.assetHub;
       document.querySelector<HTMLInputElement>("#ep-bulletin")!.value = preset.bulletin ?? "";
-    }
+      // Picking a network in the header switches to it (the drawer is for custom URLs).
+      void doConnect();
+    } else setDrawer(true);
   });
 
   // Delegated handlers for the chart's "reset zoom" / "full screen" buttons (they
@@ -1713,9 +1933,18 @@ function wire(): void {
 
   // Deep links: follow hash changes (brand link, back/forward, pasted #page links).
   window.addEventListener("hashchange", () => {
-    const pg = pageFromHash();
-    if (pg !== state.page) setPage(pg);
-    window.scrollTo(0, 0);
+    const h = parseHash();
+    applyNetParam(h.params, true);
+    const range = h.params.get("range") as RangeKey | null;
+    if (h.page === "trends" && range && range !== state.trends.range) {
+      state.trends.range = range;
+      if (state.page === "trends") void loadTrends(range);
+    }
+    if (h.page !== state.page) setPage(h.page);
+    if (h.section) {
+      document.querySelector(`#ov-${CSS.escape(h.section)}`)?.scrollIntoView({ block: "start" });
+      writeHash();
+    } else window.scrollTo(0, 0);
   });
 
   document.addEventListener("keydown", (ev) => {
@@ -1813,6 +2042,13 @@ function wire(): void {
 }
 
 app.innerHTML = shell();
+// A shared link may name the network (`?net=`) and the Trends range (`?range=`).
+const initialHash = parseHash();
+applyNetParam(initialHash.params, false);
+{
+  const r = initialHash.params.get("range");
+  if (r === "24h" || r === "7d" || r === "30d" || r === "90d" || r === "all") state.trends.range = r;
+}
 // Reflect the matching preset (if any) in the dropdown on first load.
 const matching = presetFor(state.endpoints);
 if (matching) document.querySelector<HTMLSelectElement>("#preset")!.value = matching.name;

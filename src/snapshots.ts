@@ -34,12 +34,13 @@ export interface SnapshotCoinageInstance {
   /** Wrapped asset symbol / decimals (from People Assets.Metadata), when known. */
   sym?: string;
   dec?: number;
-  /** Circulating coins (Coinage.CoinsByOwner entries of this instance). */
-  coins: number;
+  /** Circulating coins (Coinage.CoinsByOwner entries of this instance). Omitted once
+   *  the map is too large to enumerate cheaply (collector KEY_CAP). */
+  coins?: number;
   /** Coins held in recyclers (recycler ring members − RecyclersUnloadedCount). */
   rec: number;
-  /** Total value of circulating coins. */
-  coinVal: number;
+  /** Total value of circulating coins (omitted with `coins`). */
+  coinVal?: number;
   /** Total value held in recyclers. */
   recVal: number;
   /** TotalValueOfDestroyedCoins. */
@@ -59,7 +60,7 @@ export interface SnapshotRow {
    *  the finalized head for live rows): number, timestamp (ms), runtime spec version. */
   a: { n: number; ts?: number; spec?: number };
   /** Person registries: full people with keys (People.CounterForKeys), lite people
-   *  (PeopleLite.LitePeople entries). */
+   *  (PeopleLite.CounterForLitePeople; rows before 2026-12-16 counted LitePeople entries, the same number). */
   ppl?: { full?: number; lite?: number };
   /** People-family ring collections by label. */
   col: Record<string, SnapshotCollection>;

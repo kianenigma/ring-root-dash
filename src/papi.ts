@@ -21,6 +21,7 @@ import { ah, ahDot, people, peopleDot } from "@polkadot-api/descriptors";
 import { createClient, type PolkadotClient, type TypedApi } from "polkadot-api";
 import { getWsProvider } from "polkadot-api/ws-provider/web";
 import type { Endpoints } from "./config";
+import { type Meter, metered, newMeter } from "./chainio";
 
 /** The paseo-next People runtime: everything mainnet has, plus the game/PoI pallets. */
 export type ExtendedPeopleApi = TypedApi<typeof people>;
@@ -56,6 +57,8 @@ export interface AhFeatures {
 
 export interface ChainConn<Api, Features> {
   client: PolkadotClient;
+  /** Every request and byte on this chain's socket since it opened. */
+  meter: Meter;
   api: Api;
   features: Features;
 }
@@ -127,8 +130,10 @@ async function ahFeaturesOf(client: PolkadotClient): Promise<AhFeatures> {
 }
 
 export async function connect(endpoints: Endpoints): Promise<Connections> {
-  const peopleClient = createClient(getWsProvider(endpoints.people));
-  const ahClient = createClient(getWsProvider(endpoints.assetHub));
+  const peopleMeter = newMeter();
+  const ahMeter = newMeter();
+  const peopleClient = createClient(metered(getWsProvider(endpoints.people), peopleMeter));
+  const ahClient = createClient(metered(getWsProvider(endpoints.assetHub), ahMeter));
   try {
     const [peopleFeatures, ahFeatures] = await Promise.all([
       peopleFeaturesOf(peopleClient),
@@ -137,6 +142,7 @@ export async function connect(endpoints: Endpoints): Promise<Connections> {
     return {
       people: {
         client: peopleClient,
+        meter: peopleMeter,
         api:
           peopleFeatures.family === "paseo-next"
             ? peopleClient.getTypedApi(people)
@@ -145,6 +151,7 @@ export async function connect(endpoints: Endpoints): Promise<Connections> {
       },
       assetHub: {
         client: ahClient,
+        meter: ahMeter,
         api:
           ahFeatures.family === "paseo-next"
             ? ahClient.getTypedApi(ah)

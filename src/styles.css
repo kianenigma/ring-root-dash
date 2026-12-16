@@ -339,6 +339,8 @@ header.top { background: var(--bg); }
   .conn-drawer .ep-bulletin { grid-column: 1 / 3; }
 }
 .conn-drawer.hidden { display: none; }
+.drawer-note { grid-column: 1 / -1; margin: 0; font-size: 11.5px; color: var(--muted); }
+.drawer-note.hidden { display: none; }
 .ep { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .ep-name { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; color: var(--muted); }
 .ep input { width: 100%; font-family: var(--font-mono); font-size: 12px; }
@@ -736,6 +738,40 @@ main {
 .status-dot.ok { background: var(--ok); }
 .status-dot.warn { background: var(--warn); }
 .status-dot.bad { background: var(--bad); }
+
+/* Overview health verdict: one line under the hero; lists only what fails. */
+.verdict {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: -18px 0 26px;
+  padding: 10px 14px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-strong);
+  border-radius: var(--r);
+  font-size: 13px;
+}
+.verdict.ok { border-left-color: var(--ok); }
+.verdict.warn { border-left-color: var(--warn); }
+.verdict.bad { border-left-color: var(--bad); }
+.verdict-text { color: var(--text); min-width: 0; }
+.verdict.ok .verdict-text { color: var(--muted); }
+.verdict-list { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 0; list-style: none; }
+.verdict-list a { color: var(--text); }
+.verdict-list .warn { color: var(--warn); }
+.verdict-list .bad { color: var(--bad); }
+.verdict-asof { margin-left: auto; font-size: 11.5px; color: var(--faint); white-space: nowrap; }
+.ov-fig .v a { color: inherit; text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
+.ov-fig .v a:hover { text-decoration-color: var(--accent); }
+
+/* Ring propagation: the people / coinage split, with a plain-language caption. */
+.group-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; margin: 22px 0 4px; }
+.group-head h3 { margin: 0; }
+.group-cap { margin: 0 0 8px; font-size: 12.5px; color: var(--muted); line-height: 1.45; max-width: 100ch; }
+.card .ov-sub { margin-top: 2px; font-size: 11.5px; color: var(--muted); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
 .ov-sub { font-size: 12px; color: var(--text); }
 .ov-caption { font-size: 12px; color: var(--muted); line-height: 1.4; }

@@ -170,7 +170,20 @@ async function runLive() {
   const { collectLatest } = await import("./snapshot-collect.mjs");
   const chains = await open();
   try {
+    const snap = () => ({ p: { ...chains.people.meter }, a: { ...chains.ah.meter } });
+    // Metering: load both runtimes' metadata first so the row's own cost is separable.
+    if (process.env.SNAPSHOT_METER)
+      await Promise.all([chains.people.api.query.Timestamp.Now.getValue(), chains.ah.api.query.Timestamp.Now.getValue()]);
+    const before = snap();
     const row = validateRow(await collectLatest(chains));
+    if (process.env.SNAPSHOT_METER) {
+      const after = snap();
+      const line = (k, name) =>
+        `${name}: ${after[k].requests - before[k].requests} requests, ${kb(after[k].bytesIn - before[k].bytesIn)} in for the row ` +
+        `(session incl. connect + metadata: ${after[k].requests} requests, ${kb(after[k].bytesIn)} in)`;
+      log(`meter: ${line("p", "People")}`);
+      log(`meter: ${line("a", "Asset Hub")}`);
+    }
     // Only now, with a complete validated row in hand, touch any output.
     writeRowsOut([row]);
     if (args.out) store([row]);

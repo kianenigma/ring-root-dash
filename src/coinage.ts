@@ -16,7 +16,7 @@
 // Everything here is read-only and every read is individually guarded (the same
 // `Reads` idea as live.ts), so a runtime without some entry greys out one figure.
 
-import { AccountId } from "polkadot-api";
+import { AccountId, FixedSizeBinary } from "polkadot-api";
 import type { AhApi, AhFeatures, ChainConn, PeopleApi, PeopleFeatures } from "./papi";
 import { countKeys, HashCache } from "./chainio";
 import { shortHex } from "./format";
@@ -196,7 +196,8 @@ export interface Denomination {
   unloaded: number;
   /** Members.ActiveMembers of the recycler collection (keys in built ring roots). */
   ringMembers: number;
-  /** Number of rings and the highest ring-root revision across them. */
+  /** Number of rings, and the root revision of the ring being filled (each rebuild
+   *  bumps it). */
   rings: number;
   maxRevision: number | null;
   /** Coinage.RecyclersLastRemovedRingIndex (null = none removed yet). */
@@ -244,8 +245,9 @@ export interface CoinageLive {
 }
 
 /** CoinsByOwner is decoded (per-denomination counts, ages) only up to this many
- *  entries; it is re-read every few seconds, and some networks hold 200k+ coins. */
-export const COIN_DETAIL_LIMIT = 20_000;
+ *  entries (five key pages to find out); paseo-next holds 300k+ coins, so there it is
+ *  only reported as "more than". Read only while the Coinage page is open. */
+export const COIN_DETAIL_LIMIT = 5_000;
 
 /** Value of `count` coins of exponent `value` in underlying planck. */
 export function coinPlanck(inst: Pick<CoinageInstance, "assetUnit">, value: number, count = 1): bigint {
@@ -317,7 +319,6 @@ export async function fetchCoinage(
     potEntries,
     activeEntries,
     ringStatusEntries,
-    rootEntries,
     peoplePara,
     ahPara,
   ] = await Promise.all([
@@ -358,7 +359,6 @@ export async function fetchCoinage(
     r.get("Coinage.PotContributions", [], () => Q.PotContributions.getEntries(AT)),
     r.get("Members.ActiveMembers", [], () => api.query.Members.ActiveMembers.getEntries(AT)),
     r.get("Members.RingKeysStatus", [], () => api.query.Members.RingKeysStatus.getEntries(AT)),
-    r.get("Members.Root", [], () => api.query.Members.Root.getEntries(AT)),
     r.get("ParachainInfo.ParachainId (People)", null as number | null, () =>
       api.query.ParachainInfo.ParachainId.getValue(AT),
     ),
@@ -447,11 +447,6 @@ export async function fetchCoinage(
     list.push({ ring: e.keyArgs[1], total: e.value.total });
     ringsById.set(id, list);
   }
-  const maxRevById = new Map<string, number>();
-  for (const e of rootEntries) {
-    const id = e.keyArgs[0].asHex();
-    maxRevById.set(id, Math.max(maxRevById.get(id) ?? -1, e.value.revision));
-  }
   const activeById = new Map<string, number>();
   for (const e of activeEntries) activeById.set(e.keyArgs[0].asHex(), e.value);
 
@@ -498,7 +493,7 @@ export async function fetchCoinage(
         unloaded: unloadedBy.get(k) ?? 0,
         ringMembers: activeById.get(identifier) ?? 0,
         rings: rings.length,
-        maxRevision: maxRevById.has(identifier) ? (maxRevById.get(identifier) as number) : null,
+        maxRevision: null as number | null,
         lastRemovedRing: lastRemovedBy.has(k) ? (lastRemovedBy.get(k) as number) : null,
         archivedRings: arch?.rings ?? 0,
         archivedRemaining: arch?.remaining ?? 0,
@@ -506,6 +501,17 @@ export async function fetchCoinage(
       };
     })
     .sort((a, b) => a.instance - b.instance || a.value - b.value);
+
+  // Revision of each recycler's filling ring: two point reads per denomination instead
+  // of the whole Members.Root map (which holds every ring of every collection).
+  await Promise.all(
+    denominations.map(async (d) => {
+      const key = FixedSizeBinary.fromHex(d.identifier) as never;
+      const idx = await r.get(`Members.CurrentRingIndex(2^${d.value})`, 0, () => api.query.Members.CurrentRingIndex.getValue(key, AT));
+      const root = await r.get(`Members.Root(2^${d.value})`, undefined, () => api.query.Members.Root.getValue(key, idx, AT));
+      d.maxRevision = root ? root.revision : null;
+    }),
+  );
 
   // ---- Unload tokens ----
   const timeMs = now === null ? null : Number(now);
@@ -765,4 +771,73 @@ export async function peopleBlockTime(
   if (!h) return null;
   const t = await withRetry(() => conn.api.query.Timestamp.Now.getValue({ at: h as Hex }));
   return t === null ? null : Number(t);
+}
+
+// ---------- Overview summary (bounded) ----------
+
+/** What the Overview shows about Coinage: coins waiting in recyclers and their value.
+ *  Same definition as the Coinage page (loaded − unloaded, per denomination). */
+export interface CoinageSummary {
+  instance: { id: number; symbol: string | null; decimals: number | null; assetUnit: bigint } | null;
+  /** Σ (RingKeysStatus.total − RecyclersUnloadedCount) over the instance's recyclers. */
+  waiting: number;
+  waitingValue: bigint;
+  /** Σ RingKeysStatus.total: coin keys ever loaded into the live recycler rings. */
+  loaded: number;
+  denominations: number;
+  readAtMs: number;
+  warnings: string[];
+}
+
+/**
+ * Coins waiting in recyclers, read per recycler collection: `RecyclerCollectionCreated`
+ * (one entry per denomination, a small fixed set), `RingKeysStatus(recycler, *)` per
+ * denomination (old recycler rings are removed by the pallet's cleanup, so this is
+ * bounded by the live rings, not by history) and `RecyclersUnloadedCount`. It never
+ * touches `CoinsByOwner`, which grows with every coin.
+ */
+export async function fetchCoinageSummary(people: ChainConn<PeopleApi, PeopleFeatures>): Promise<CoinageSummary> {
+  const api = people.api;
+  const r = new Reads();
+  const [instEntries, created, unloadedCounts] = await Promise.all([
+    r.get("Coinage.Instances", [], () => api.query.Coinage.Instances.getEntries(AT)),
+    r.get("Coinage.RecyclerCollectionCreated", [], () => api.query.Coinage.RecyclerCollectionCreated.getEntries(AT)),
+    r.get("Coinage.RecyclersUnloadedCount", [], () => api.query.Coinage.RecyclersUnloadedCount.getEntries(AT)),
+  ]);
+  const first = [...instEntries].sort((a, b) => a.keyArgs[0] - b.keyArgs[0])[0];
+  let instance: CoinageSummary["instance"] = null;
+  if (first) {
+    const meta = await r.get("Assets.Metadata", null, () => api.query.Assets.Metadata.getValue(first.value.asset_id, AT));
+    instance = {
+      id: first.keyArgs[0],
+      symbol: meta ? asText(meta.symbol) : null,
+      decimals: meta ? meta.decimals : null,
+      assetUnit: first.value.asset_unit,
+    };
+  }
+  const unloadedBy = new Map<string, number>();
+  for (const e of unloadedCounts) {
+    const [inst, value] = e.keyArgs[0];
+    unloadedBy.set(`${inst}:${value}`, (unloadedBy.get(`${inst}:${value}`) ?? 0) + e.value);
+  }
+  const denoms = created.map((e) => ({ inst: e.keyArgs[0], value: e.keyArgs[1] })).filter((d) => !instance || d.inst === instance.id);
+  const loadedBy = await Promise.all(
+    denoms.map((d) =>
+      r
+        .get(`Members.RingKeysStatus(recycler 2^${d.value})`, [], () =>
+          api.query.Members.RingKeysStatus.getEntries(FixedSizeBinary.fromHex(recyclerId(d.inst, d.value)) as never, AT),
+        )
+        .then((es) => es.reduce((s, e) => s + e.value.total, 0)),
+    ),
+  );
+  let waiting = 0;
+  let waitingValue = 0n;
+  let loaded = 0;
+  denoms.forEach((d, i) => {
+    const held = Math.max(0, loadedBy[i] - (unloadedBy.get(`${d.inst}:${d.value}`) ?? 0));
+    loaded += loadedBy[i];
+    waiting += held;
+    if (instance) waitingValue += coinPlanck(instance, d.value, held);
+  });
+  return { instance, waiting, waitingValue, loaded, denominations: denoms.length, readAtMs: Date.now(), warnings: r.warnings };
 }

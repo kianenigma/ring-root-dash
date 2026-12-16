@@ -13,35 +13,55 @@ and **Propagation history** (plus a summit-only **Stats** page). The URL hash ke
 original page ids (`#live`, `#history`), so old links still work; a link to the retired
 `#setup` page opens the Overview.
 
+**Deep links.** The hash carries the page, the network and (on Trends) the range, e.g.
+`#trends?net=polkadot&range=7d` or `#live?net=paseo-next`; `#overview/coinage` scrolls to an
+Overview section. The browser tab title names the page and, off Polkadot, the network.
+
+**What a view costs.** The endpoints drawer (click the People → Asset Hub pill) shows the
+requests and bytes this tab has used per chain. Reads are kept bounded: no hot path
+enumerates a map with one entry per person or per coin.
+
 ## Overview page
 
-Live — re-read on every finalized block.
+Live, but cheap: a fixed set of O(1) reads (counters, single values and a few point reads per
+people collection), re-run on each new finalized People block while the page is open (one
+pass at a time). Nothing on it enumerates a map whose size grows with people or coins.
 
-- **Headline: people who have joined** — `Resources.Consumers` (every registered person, by
-  credibility: lite or full), with the lite / full split.
-- **Identity** — lite people (`PeopleLite.LitePeople`, by attestation method), full people
-  (`People.People`), usernames, lite / full people already inside a ring
-  (`Members.ActiveMembers`, ring count, ring being filled), people waiting to be onboarded
-  (queue + cohort gating), personal ids issued (`People.NextPersonalId`), and a compact
-  table of the two people collections.
-- **People → Asset Hub propagation** — rings in sync on Asset Hub, largest revision lag,
-  notifier batches sealed on People but not yet applied on Asset Hub, when the newest ring
-  update reached Asset Hub, notifier state, missing ring indices, and the subscription.
-  The applied batch comes from `MembersSubscriber.ProcessingState` when it decodes, otherwise
-  from the highest `source_sequence` among the ring records on Asset Hub (the committed
-  `ahDot` descriptors no longer decode `ProcessingState` on mainnet).
-- **Recent activity** — registrations in the Propagation-history window and their median
-  time to reach Asset Hub (appears once that scan has run).
-- **Coinage** — coins held, coins waiting in recyclers (with value), free unload tokens used
-  in the current period.
-- **Bulletin storage** — finalized block and age, how long files are kept, bytes uploaded
-  in the last 24 h (from snapshots) and permanent storage used. Shown only while the
-  Bulletin connection is up; otherwise the group is simply absent.
-- **Chains** — finalized height, block age (time since the finalized block's on-chain
-  timestamp) and runtime version, per chain.
+- **Health line** (under the hero) — one line that lists only the checks that fail or need
+  attention, each linking to where to look: People / Asset Hub block age (warn > 3 min,
+  bad > 10 min; a normal finalized block is about a minute old), the Asset Hub
+  subscription, filling rings in sync on Asset Hub, notifier batches in transit (one in
+  flight is normal), missing rings on Asset Hub, onboarding, and Bulletin reachable. When
+  everything passes it says so and names the checks.
+- **Headline: people who have joined** — `PeopleLite.CounterForLitePeople` +
+  `People.CounterForKeys`, with the lite / full split; sparkline and 24 h / 7 d deltas from
+  the snapshots (Polkadot only).
+- **Identity** — lite and full people, **people in rings** (`Members.ActiveMembers` of the
+  two people collections; the difference to "joined" is people not yet in a ring), people
+  waiting to be onboarded (`OnboardingQueue` + not-yet-included keys of the filling ring),
+  personal ids issued (`People.NextPersonalId`) and the two people collections.
+- **People → Asset Hub propagation** — whether each people collection's filling ring has
+  reached Asset Hub at the same revision (`Members.Root` vs `MembersSubscriber.RingRoots`,
+  point reads), notifier batches sealed on People but not yet applied on Asset Hub, when
+  the newest ring update reached Asset Hub, notifier state, missing ring indices, and the
+  subscription.
+- **Recent activity** — from the hourly snapshots: new people and ring rebuilds over the
+  last 24 h, and the batch lag seen at the snapshots. Says how old the newest snapshot is.
+  (It used to come from a block scan that started on every load; that is gone.)
+- **Coinage** — coins waiting in recyclers, live (same figure as on the Coinage page), and
+  coins held by accounts from the newest snapshot, since counting those means reading every
+  coin. Refreshed every 5 min.
+- **Bulletin storage** — finalized block and age, retention, bytes uploaded in the last
+  24 h (from snapshots) and permanent storage used. Shown only while Bulletin is connected.
+- **Chains** — finalized height (linked to the explorer), block age and runtime, per chain.
 
-Map-iterating counts (people, consumers) are re-read at most every 30 s; everything else per
-block. A read that fails on a runtime turns into a listed warning and a dash, not a blank page.
+A read that fails on a runtime turns into a listed warning and a dash, not a blank page.
+
+**Members vs people.** A ring member is a *key*. The people collections hold one key per
+person; Coinage's recyclers reuse the same ring machinery for coin keys. The Ring
+propagation page therefore splits "people in rings" from "coin keys in recycler rings";
+its people figure equals the Overview's, and the Coinage page's "waiting in recyclers"
+equals the Overview's coins-waiting figure.
 
 ## Trends page (snapshot history)
 
@@ -79,9 +99,10 @@ recycler, alias, free / paid unload tokens), then shows, live:
 - **Coins by age**, the pallet **parameters** (constants), **unload tokens** (free tokens used
   per period from `ConsumedFreeUnloadTokens`; paid-token periods and their collections), and
   pot contributions for sponsored instances when there are any.
-- **Recent Coinage events** — opening the page scans every People block of the last 6 hours
+- **Recent Coinage events** — opening the page scans every People block of the last hour
   (newest first, rendered as it goes; `+1h` / `+6h older` extend it; it then follows new
-  blocks). Events are decoded with the chain's own metadata, so a block carrying an event
+  blocks). Nothing is scanned until the page is opened; the page's storage reads refresh
+  every 30 s. Events are decoded with the chain's own metadata, so a block carrying an event
   from a pallet newer than the generated descriptors does not hide its Coinage events.
   Blocks that still cannot be read are listed rather than skipped silently.
 
@@ -125,13 +146,17 @@ why, at the bottom.
 
 ## Ring propagation page
 
-Always live — subscribes to each chain's finalized-block stream and re-reads storage on
-every new finalized block; there is no manual refresh. (This was the original "Live" page;
+Live while open — its tables are re-read at most every 30 s, and only while this page is
+showing (other pages do not pay for them). (This was the original "Live" page;
 the project started as a tool to debug
 [paritytech/individuality#1060](https://github.com/paritytech/individuality/issues/1060),
 "intermittent ring root propagation lag from People to AH".)
 
-- **People** — registered members (sum of `ActiveMembers`), per-collection ring indices,
+- **People** — **people in rings** (`ActiveMembers` of the people collections) and,
+  separately, **coin keys in recycler rings** (Coinage recyclers reuse the ring machinery,
+  one key per coin). Collections, rings and ring roots are grouped the same way (people /
+  coinage / other). Ring roots are shown by their first 18 hex characters (they share a
+  long common tail); hover for the full value. Per-collection ring indices,
   **cohort/onboarding state** (cohort size, members awaiting onboarding, and a banner when
   members are stuck below the cohort size), current ring roots + revisions, and the full
   members-notifier state: `SealedBatchSequence`, `PageState`, pending updates per page, the
@@ -144,14 +169,14 @@ the project started as a tool to debug
 
 ## Propagation history page
 
-On connect, startup depends on the cache:
-- **Nothing cached** → scan the **last 1 hour**.
-- **Something cached** → fill the gap between the newest cached block and the current tip, and
-  **stop at the cached extent** (the oldest cached block). The prior session's data reappears
-  instantly (replayed from cache) and only the recent gap is fetched — even if the cached
-  extent is shorter or much longer than an hour.
+**Scanned only on request.** Nothing is scanned on connect or on other pages. Opening this
+page scans the **last 10 minutes** (blocks already in the local cache are replayed, not
+re-read); everything older is behind the **Load older** buttons. Blocks are read 6 at a time
+per chain, and member → collection attribution uses point lookups
+(`Members.Members(collection, key)`) for the keys seen in the window rather than reading the
+whole member map.
 
-Either way the two chains are scanned to the **same wall-clock floor**, so after startup the
+The two chains are scanned to the **same wall-clock floor**, so after the first load the
 People and Asset Hub ranges are guaranteed **contiguous and time-matched**. You can then load
 **+1m / +10m / +1h / +6h / +1d / +1w** more, each extending further into the past **from the
 earliest block currently shown** (re-using the cache, fetching only what's missing). Loads larger than **10 minutes** are scanned in **10-minute chunks and rendered
