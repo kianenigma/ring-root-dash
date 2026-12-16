@@ -27,10 +27,31 @@ import { TIPS } from "./tips";
 export function th(label: string, tip: string): string {
   return `<th title="${tip}">${label}</th>`;
 }
-/** A mono cell showing shortened hex, with the full value as a tooltip. */
-function hexCell(full: string): string {
-  return `<td class="mono" title="${full}">${shortHex(full)}</td>`;
+/** A ring-root cell. Roots are 288-byte commitments whose last bytes are the same for
+ *  every ring (a fixed part of the encoding), so "head…tail" made different rings look
+ *  identical. Show a longer head only; the full value is the tooltip. */
+function rootCell(full: string): string {
+  return `<td class="mono" title="${full}">${full.slice(0, 18)}…</td>`;
 }
+
+/** Parachains we can name in plain words (same id on Polkadot and Paseo). */
+const PARA_NAMES: Record<number, string> = { 1000: "Asset Hub" };
+export function paraLabel(id: number, ahParaId: number | null = null): string {
+  const name = id === ahParaId ? "Asset Hub" : PARA_NAMES[id];
+  return name ? `${name} (para ${id})` : `para ${id}`;
+}
+
+export type CollectionKind = "people" | "recycler" | "paid" | "other";
+/** Which family a ring collection belongs to: the two people collections, Coinage
+ *  recyclers (one per coin denomination), Coinage paid unload tokens, or other. */
+export function collectionKind(id: string): CollectionKind {
+  const label = identifierLabel(id);
+  if (label === "people" || label === "people-lite") return "people";
+  if (label.startsWith("coinage/recycler")) return "recycler";
+  if (label.startsWith("coinage/paidtkn")) return "paid";
+  return "other";
+}
+
 /** A collection-identifier cell: friendly label, full hex as tooltip. */
 export function identCell(full: string): string {
   return `<td class="ident" title="${full}">${escapeHtml(identifierLabel(full))}</td>`;
@@ -133,71 +154,83 @@ function readWarnings(warnings: string[]): string {
   </div>`;
 }
 
-export function renderPeopleLive(p: PeopleLive, consoleUrl: string): string {
-  const collectionRows = p.collections
-    .map(
-      (c) =>
-        `<tr${identAttr(c.identifier)}>${identCell(c.identifier)}<td>${c.activeMembers.toLocaleString("en-US")}</td><td>${c.currentRingIndex}</td><td>${c.onboardingSize || "—"}</td><td>${c.queued + c.notIncluded}</td><td>${cohortCell(cohortStatus(c))}</td></tr>`,
-    )
-    .join("");
+const fmtN = (x: number) => x.toLocaleString("en-US");
 
-  const ringRows = [...p.rings]
-    .sort((x, y) => y.ringIndex - x.ringIndex || x.identifier.localeCompare(y.identifier))
-    .map(
-      (r) =>
-        `<tr${identAttr(r.identifier)}>${identCell(r.identifier)}<td>${r.ringIndex}</td><td>${r.revision}</td>${hexCell(r.root)}</tr>`,
-    )
-    .join("");
+export function renderPeopleLive(p: PeopleLive, consoleUrl: string, ahParaId: number | null = null): string {
+  const kinds = new Map(p.collections.map((c) => [c.identifier, collectionKind(c.identifier)]));
+  const kindOf = (id: string): CollectionKind => kinds.get(id) ?? collectionKind(id);
+  const ofKind = (...k: CollectionKind[]) => p.collections.filter((c) => k.includes(kindOf(c.identifier)));
+  const sumActive = (cs: PeopleCollection[]) => cs.reduce((s, c) => s + c.activeMembers, 0);
+  const peopleCols = ofKind("people");
+  const recCols = ofKind("recycler");
+  const paidCols = ofKind("paid");
+  const otherCols = ofKind("other");
+  const coinCols = [...recCols, ...paidCols];
+  const ringsOf = (k: CollectionKind[]) => p.rings.filter((r) => k.includes(kindOf(r.identifier))).length;
+  const inRings = sumActive(peopleCols);
+  const lite = peopleCols.find((c) => identifierLabel(c.identifier) === "people-lite");
+  const full = peopleCols.find((c) => identifierLabel(c.identifier) === "people");
+  const coinKeys = sumActive(recCols);
+  const paidKeys = sumActive(paidCols);
+  const notYet = peopleCols.reduce((s, c) => s + c.queued + c.notIncluded, 0);
+
+  const collectionRow = (c: PeopleCollection) =>
+    `<tr${identAttr(c.identifier)}>${identCell(c.identifier)}<td class="num">${fmtN(c.activeMembers)}</td><td class="num">${c.currentRingIndex}</td><td class="num">${c.onboardingSize || "—"}</td><td class="num">${fmtN(c.queued + c.notIncluded)}</td><td>${cohortCell(cohortStatus(c))}</td></tr>`;
+  const ringRow = (r: PeopleLive["rings"][number]) =>
+    `<tr${identAttr(r.identifier)}>${identCell(r.identifier)}<td class="num">${r.ringIndex}</td><td class="num">${r.revision}</td>${rootCell(r.root)}</tr>`;
+  const ringRows = (k: CollectionKind[]) =>
+    [...p.rings]
+      .filter((r) => k.includes(kindOf(r.identifier)))
+      .sort((x, y) => x.identifier.localeCompare(y.identifier) || y.ringIndex - x.ringIndex)
+      .map(ringRow)
+      .join("");
+  const colHead = (members: string, membersTip: string) =>
+    `${th("Collection", TIPS.identifier)}${th(members, membersTip)}${th("Filling ring", TIPS.currentRingIdx)}${th("Cohort size", TIPS.onboardingSize)}${th("Awaiting", TIPS.awaiting)}${th("Onboarding", TIPS.cohort)}`;
+  const ringHead = `${th("Collection", TIPS.identifier)}${th("Ring", TIPS.ringIndex)}${th("Rev", TIPS.revision)}${th("Root (start)", TIPS.root)}`;
 
   const n = p.notifier;
   const batch = n.currentBatch
-    ? `seq ${n.currentBatch.sequence}, sealed@${n.currentBatch.sealedAt}, ${n.currentBatch.remainingSubscribers} subscriber(s) left, sealed ${fmtAgo(n.currentBatch.sourceTimeS)}`
-    : `<span class="ok">none active</span>`;
+    ? `batch #${n.currentBatch.sequence}, sealed at block #${n.currentBatch.sealedAt} (${fmtAgo(n.currentBatch.sourceTimeS)}), ${n.currentBatch.remainingSubscribers} subscriber(s) still to receive it`
+    : `<span class="ok">none — the notifier is idle</span>`;
   const pages = n.pendingUpdatesPerPage.length
-    ? n.pendingUpdatesPerPage.map((x) => `p${x.page}:${x.count}`).join(", ")
-    : "—";
-  const subs = n.subscribers.length
-    ? n.subscribers.map((s) => `${s.paraId} (initSeq ${s.lastInitSequence})`).join(", ")
+    ? n.pendingUpdatesPerPage.map((x) => `page ${x.page}: ${x.count}`).join(", ")
     : "none";
+  const subs = n.subscribers.length
+    ? n.subscribers.map((s) => `${paraLabel(s.paraId, ahParaId)}, subscribed from batch #${s.lastInitSequence}`).join("; ")
+    : "none";
+  const got = n.subscribersWithCurrentBatch.map((id) => paraLabel(id, ahParaId)).join(", ");
 
   return `
   <section class="panel">
-    <h2>People <small>${escapeHtml(p.chainName)} · #${p.finalized}</small>${consoleLink(consoleUrl)}</h2>
+    <h2>People <small>${escapeHtml(p.chainName)} · #${fmtN(p.finalized)}</small>${consoleLink(consoleUrl)}</h2>
     ${readWarnings(p.warnings)}
-    ${cohortBanner(p.collections)}
+    ${cohortBanner(peopleCols)}
     <div class="cards">
-      <div class="card" title="${TIPS.registeredMembers}"><div class="k">Registered members</div><div class="v">${p.totalActiveMembers.toLocaleString("en-US")}</div></div>
-      <div class="card" title="${TIPS.collections}"><div class="k">Collections</div><div class="v">${p.collections.length}</div></div>
-      <div class="card" title="${TIPS.peopleRings}"><div class="k">Rings</div><div class="v">${p.rings.length}</div></div>
+      <div class="card" title="${TIPS.peopleInRings}"><div class="k">People in rings</div><div class="v">${fmtN(inRings)}</div><div class="ov-sub">${lite ? `${fmtN(lite.activeMembers)} lite` : ""}${full ? ` · ${fmtN(full.activeMembers)} full` : ""}${notYet ? ` · ${fmtN(notYet)} waiting` : ""}</div></div>
+      <div class="card" title="${TIPS.coinKeys}"><div class="k">Coin keys in recycler rings</div><div class="v">${fmtN(coinKeys)}</div><div class="ov-sub">${recCols.length} recyclers${paidKeys ? ` · ${fmtN(paidKeys)} paid-token keys` : ""}</div></div>
+      <div class="card" title="${TIPS.collections}"><div class="k">Collections</div><div class="v">${peopleCols.length} <small>people</small> · ${coinCols.length} <small>coinage</small>${otherCols.length ? ` · ${otherCols.length} <small>other</small>` : ""}</div></div>
+      <div class="card" title="${TIPS.peopleRings}"><div class="k">Rings</div><div class="v">${ringsOf(["people"])} <small>people</small> · ${ringsOf(["recycler", "paid"])} <small>coinage</small>${otherCols.length ? ` · ${ringsOf(["other"])} <small>other</small>` : ""}</div></div>
     </div>
+    <p class="group-cap">A ring member is a <b>key</b>, not a person. People collections hold one key per person. Coinage reuses the same ring machinery: loading a coin into a recycler adds its key to that denomination's ring, and the key stays there after the coin is unloaded. So people and coin keys are counted separately here: people in rings is the Overview's “people in rings”; coin keys are every coin ever loaded into a live recycler ring, of which the Coinage page's “waiting in recyclers” are the ones not unloaded yet.</p>
 
-    <h3 title="${TIPS.notifier}">Members-notifier</h3>
+    <h3 title="${TIPS.notifier}">Members-notifier <small>sends ring changes to Asset Hub</small></h3>
     <table class="kv">
       <tr>${th("Sealed batch sequence", TIPS.sealedBatchSeq)}<td>${n.sealedBatchSequence}</td></tr>
-      <tr>${th("Page state", TIPS.pageState)}<td>write ${n.writePage} / send ${n.sendPage} · last update block ${n.lastUpdateBlock}</td></tr>
-      <tr>${th("Pending updates / page", TIPS.pendingUpdates)}<td>${pages}</td></tr>
-      <tr>${th("Current batch", TIPS.currentBatch)}<td>${batch}</td></tr>
+      <tr>${th("Page state", TIPS.pageState)}<td>write page ${n.writePage} / send page ${n.sendPage} · last update at block #${n.lastUpdateBlock}</td></tr>
+      <tr>${th("Ring changes not yet sealed", TIPS.pendingUpdates)}<td>${pages}</td></tr>
+      <tr>${th("Batch being sent", TIPS.currentBatch)}<td>${batch}</td></tr>
       <tr>${th("Subscribers", TIPS.notifierSubscribers)}<td>${escapeHtml(subs)}</td></tr>
-      <tr>${th("Already got current batch", TIPS.gotCurrentBatch)}<td>${n.subscribersWithCurrentBatch.join(", ") || "—"}</td></tr>
+      <tr>${th("Already got this batch", TIPS.gotCurrentBatch)}<td>${escapeHtml(got) || "—"}</td></tr>
     </table>
 
-    ${table({
-      id: "people-collections",
-      title: "Collections",
-      head: `${th("Identifier", TIPS.identifier)}${th("Active members", TIPS.activeMembers)}${th("Current ring idx", TIPS.currentRingIdx)}${th("Cohort size", TIPS.onboardingSize)}${th("Awaiting", TIPS.awaiting)}${th("Onboarding", TIPS.cohort)}`,
-      rows: collectionRows,
-      cols: 6,
-      searchable: true,
-    })}
+    <div class="group-head"><h3>People collections</h3><span class="muted">propagated to Asset Hub</span></div>
+    ${table({ id: "people-collections", title: "Collections", head: colHead("People in rings", TIPS.activeMembers), rows: peopleCols.map(collectionRow).join(""), cols: 6 })}
+    ${table({ id: "people-rings", title: "Ring roots (current)", head: ringHead, rows: ringRows(["people"]), cols: 4, searchable: true })}
 
-    ${table({
-      id: "people-rings",
-      title: "Ring roots (current)",
-      head: `${th("Identifier", TIPS.identifier)}${th("Ring", TIPS.ringIndex)}${th("Rev", TIPS.revision)}${th("Root", TIPS.root)}`,
-      rows: ringRows,
-      cols: 4,
-      searchable: true,
-    })}
+    <div class="group-head"><h3>Coinage collections</h3><span class="muted">recyclers and paid unload tokens · stay on People, not propagated</span></div>
+    ${table({ id: "coinage-collections", title: "Collections", tip: "One recycler ring collection per coin denomination (coinage/recycler 2^d), plus one per paid-unload-token period (coinage/paidtkn #period).", head: colHead("Keys in rings", "Members.ActiveMembers: coin keys (recyclers) or bought tokens (paid) inside built ring roots"), rows: coinCols.map(collectionRow).join(""), cols: 6, searchable: true })}
+    ${table({ id: "coinage-rings", title: "Ring roots (current)", head: ringHead, rows: ringRows(["recycler", "paid"]), cols: 4, searchable: true })}
+    ${otherCols.length ? table({ id: "other-collections", title: "Other collections", head: colHead("Keys in rings", TIPS.activeMembers), rows: otherCols.map(collectionRow).join(""), cols: 6 }) + table({ id: "other-rings", title: "Other ring roots", head: ringHead, rows: ringRows(["other"]), cols: 4 }) : ""}
   </section>`;
 }
 
@@ -226,10 +259,10 @@ export function renderAhLive(a: AhLive, consoleUrl: string): string {
     .map((r) => {
       const latest = r.records[r.records.length - 1];
       const rev = latest ? latest.revision : "—";
-      const root = latest ? hexCell(latest.root) : "<td>—</td>";
+      const root = latest ? rootCell(latest.root) : "<td>—</td>";
       const src = latest ? fmtAgo(latest.sourceTimeS) : "—";
       const seq = latest ? latest.sourceSequence : "—";
-      return `<tr${identAttr(r.identifier)}>${identCell(r.identifier)}<td>${r.ringIndex}</td><td>${rev}</td>${root}<td>${seq}</td><td>${src}</td></tr>`;
+      return `<tr${identAttr(r.identifier)}>${identCell(r.identifier)}<td>${r.ringIndex}</td><td>${rev}</td>${root}<td class="num">${seq}</td><td>${src}</td></tr>`;
     })
     .join("");
 
@@ -240,7 +273,7 @@ export function renderAhLive(a: AhLive, consoleUrl: string): string {
     ${readWarnings(a.warnings)}
     <div class="cards">
       <div class="card" title="${TIPS.subscription}"><div class="k">Subscription</div><div class="v small">${escapeHtml(a.subscription)}</div></div>
-      <div class="card" title="${TIPS.ringCollections}"><div class="k">Ring collections</div><div class="v">${a.collections.length}</div></div>
+      <div class="card" title="${TIPS.ringCollections}"><div class="k">Collections received</div><div class="v">${a.collections.length} <small>people</small></div></div>
       <div class="card" title="${TIPS.ringsStored}"><div class="k">Rings stored</div><div class="v">${a.rings.length}</div></div>
     </div>
 
@@ -264,7 +297,7 @@ export function renderAhLive(a: AhLive, consoleUrl: string): string {
     ${table({
       id: "ah-rings",
       title: "Ring roots (latest received)",
-      head: `${th("Identifier", TIPS.identifier)}${th("Ring", TIPS.ringIndex)}${th("Rev", TIPS.revision)}${th("Root", TIPS.root)}${th("Src seq", TIPS.srcSeq)}${th("Sealed", TIPS.ahSealed)}`,
+      head: `${th("Identifier", TIPS.identifier)}${th("Ring", TIPS.ringIndex)}${th("Rev", TIPS.revision)}${th("Root (start)", TIPS.root)}${th("From batch", TIPS.srcSeq)}${th("Sealed on People", TIPS.ahSealed)}`,
       rows: ringRows,
       cols: 6,
       searchable: true,
@@ -289,7 +322,7 @@ export function renderInTransit(rows: InTransitRow[]): string {
   <section class="panel full">
     ${table({
       id: "intransit",
-      title: "In transit",
+      title: `In transit <small>people rings · ${rows.filter((r) => r.behindBy === 0).length} of ${rows.length} in sync on Asset Hub</small>`,
       tip: TIPS.inTransit,
       head: `${th("Identifier", TIPS.identifier)}${th("Ring", TIPS.ringIndex)}${th("People rev", TIPS.peopleRev)}${th("AH rev", TIPS.ahRev)}${th("Status", TIPS.inTransitStatus)}`,
       rows: body,

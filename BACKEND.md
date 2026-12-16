@@ -190,13 +190,13 @@ reads, plus block identity for debugging:
 | `src` | `"c"` scheduled/live, `"b"` backfill | debugging |
 | `p` | People block read: `{ n, spec }` (number, runtime spec version) | dedup key, debugging |
 | `a` | Asset Hub block read: `{ n, ts, spec }` | debugging (sampling skew) |
-| `ppl` | `full` = `People.CounterForKeys`, `lite` = `PeopleLite.LitePeople` count | People joined, New people per day, Overview sparkline + deltas |
+| `ppl` | `full` = `People.CounterForKeys`, `lite` = `PeopleLite.CounterForLitePeople` (same number the old `LitePeople` entry count gave) | People joined, New people per day, Overview sparkline + deltas |
 | `col[label]` | Per people-family collection (`people`, `people-lite`): `r` rings with a root, `rev` Σ ring revisions (rebuild counter), `q` members in OnboardingQueue, `ni` merged but not yet in a built root | Rings, Ring rebuilds per day, Waiting to be onboarded |
 | `notif.seq` | `MembersNotifier.SealedBatchSequence` | Notifier batches per day |
 | `sub` | AH MembersSubscriber: `seq` last processed sequence, `miss` Σ missing ring indices | Missing ring indices |
 | `lag` | People → AH propagation for subscribed collections (as `computeInTransit` in `src/live.ts`): `seq` notifier seq − AH processed seq, `revs` Σ revisions behind | Propagation lag |
-| `coin` | Coinage. `inst[id]` = `{ sym, dec, coins, rec, coinVal, recVal, burnt }`: circulating coins (`CoinsByOwner`), coins held in recyclers (ring members − `RecyclersUnloadedCount`), their total values and `TotalValueOfDestroyedCoins`, all in **asset base units** (divide by `10^dec`). `holders` = coin-holding accounts | Coins, Value, Coin holders |
-| `ah.pgas` | `Pgas.ClaimedGasAliases` entries | PGAS claims |
+| `coin` | Coinage. `inst[id]` = `{ sym, dec, coins, rec, coinVal, recVal, burnt }`: circulating coins (`CoinsByOwner`; `coins`, `coinVal` and `holders` are **omitted** once the map has `KEY_CAP` = 1,000 keys or more, see *Read cost*), coins held in recyclers (ring members − `RecyclersUnloadedCount`), their total values and `TotalValueOfDestroyedCoins`, all in **asset base units** (divide by `10^dec`). `holders` = coin-holding accounts | Coins, Value, Coin holders |
+| `ah.pgas` | `Pgas.ClaimedGasAliases` key count (omitted at `KEY_CAP` keys or more) | PGAS claims |
 | `bul` | **Optional**: Bulletin chain at its finalized block. `n` block, `spec` runtime, `perm` = `DataRenewal.PermanentStorageUsed` (bytes), `up` = the last two complete upload buckets `[{ k, i, b, p? }]` (see below). Absent when Bulletin was unreachable, disabled, or its read failed. | Data uploaded to Bulletin per day, Items per day, Permanent storage; Overview "uploaded in last 24h"; Bulletin page "Uploads over time" |
 
 **Bulletin upload buckets.** Bulletin's per-block `TransactionStorage.Transactions`
@@ -236,6 +236,35 @@ stale copies). Rows of an unknown newer version are dropped by the client. `inde
 carries `layout` (file layout version: 2 = retention, no `daily.ndjson`/`latest.json`)
 and `schema` (row version). The first v2 run on a layout-1 branch upgrades every row,
 prunes to the window, and deletes `daily.ndjson` and `latest.json`.
+
+### Read cost
+
+The collector must not get more expensive as the chain fills up. Per storage item:
+
+| Read | How | Grows with |
+| --- | --- | --- |
+| `ppl.lite` | `PeopleLite.CounterForLitePeople` (was: every `LitePeople` entry, 1.6 MB on mainnet, out of memory on paseo-next) | nothing |
+| `col.r/rev`, `lag.revs` | `Members.Root` **per people collection** (was: the whole map, recycler rings included); AH `RingRoots(generation, collection)` per collection AH tracks | people rings (~2.6 KB per ring of up to a few hundred people) |
+| `col.q` | `Members.OnboardingQueue` per people collection | the queue (normally empty) |
+| `col.ni`, recycler `rec` | `Members.RingKeysStatus`, whole map | rings (~0.4 KB each) |
+| `coin.coins/coinVal/holders` | one `state_getKeysPaged` of 1,000 keys on `Coinage.CoinsByOwner`; entries read only if fewer than 1,000 | capped: at most 1,000 keys plus the entries below the cap; above it the fields are omitted |
+| `ah.pgas` | same key count on `Pgas.ClaimedGasAliases` (keys only) | capped |
+
+There is no counter for `CoinsByOwner` or `ClaimedGasAliases`, and the Coinage pallet
+account's balance does not track coin value, so above the cap those fields stop rather
+than grow the run. Old rows keep them; the charts show a gap.
+
+Measured per row (People / Asset Hub, requests and KB received, metadata cached):
+
+| | before | after |
+| --- | --- | --- |
+| Polkadot | 15 req / 1,807 KB · 6 req / 50 KB | 18 req / 219 KB · 7 req / 42 KB |
+| paseo-next | out of memory (whole `CoinsByOwner` and `LitePeople`) | 17 req / 763 KB · 7 req / 325 KB |
+
+A whole session (connect + metadata) adds about 0.9 MB on People and 1.5 MB on Asset Hub.
+`SNAPSHOT_METER=1` logs these numbers per run; `SNAPSHOT_ANY_CHAIN=1` skips the
+Polkadot genesis check so the collector can be measured against another network (never
+publish such a row).
 
 ### Why the collector uses polkadot-api's unsafe API
 
@@ -355,7 +384,8 @@ R2 has 10 GB storage, 1M writes and 10M reads per month, and no egress fees. B2 
   commits until GitHub garbage-collects them (see above). raw.githubusercontent.com
   has no documented quota, but per-IP rate limiting exists. A chart session makes 2–3
   requests (index + 1–2 partitions).
-- **RPC**: about 25 storage queries per live run against the public Parity endpoints,
+- **RPC**: about 25 requests (≈ 260 KB) per live run against the public Parity endpoints
+  (see *Read cost*),
   plus about 28 small requests to Bulletin (bounded, see *Bulletin upload buckets*).
 
 ## Running locally
@@ -387,6 +417,10 @@ node scripts/snapshot.mjs --rebuild --out /tmp/store --report-dir /tmp/report
 node scripts/snapshot.mjs --people-ws wss://… --ah-ws wss://… --bulletin-ws wss://…
 node scripts/snapshot.mjs --bulletin-ws none          # rows without the Bulletin block
 SNAPSHOT_BUL_METER=1 node scripts/snapshot.mjs        # log Bulletin requests/bytes per row
+SNAPSHOT_METER=1 node scripts/snapshot.mjs            # log People / AH requests/bytes per row
+SNAPSHOT_ANY_CHAIN=1 SNAPSHOT_METER=1 node scripts/snapshot.mjs \
+  --people-ws wss://paseo-people-next-system-rpc.polkadot.io \
+  --ah-ws wss://paseo-asset-hub-next-rpc.polkadot.io   # measure on another network
 ```
 
 Backfill samples aligned times (multiples of the step, UTC). For each one, it finds

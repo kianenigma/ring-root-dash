@@ -14,11 +14,13 @@ export const TIPS = {
     "Ring root — the Bandersnatch ring-VRF commitment (a hash) to the set of member public keys in this ring. It is what membership proofs are verified against.",
 
   // People summary cards
-  registeredMembers:
-    "Total members currently included in rings across all collections on the People chain (sum of ActiveMembers).",
-  collections: "Number of ring-membership collections on this chain.",
+  peopleInRings:
+    "People whose key is inside a built ring of the two people collections (Members.ActiveMembers of people-lite + people). Same figure as the Overview. People who registered but whose cohort is not onboarded yet are counted as waiting, not here.",
+  coinKeys:
+    "Coin keys inside the Coinage recycler rings (Members.ActiveMembers summed over coinage/recycler collections). Each coin loaded into a recycler adds one key; unloading spends an alias but leaves the key in place, so this counts loaded coins, not people and not coins still waiting (see the Coinage page).",
+  collections: "Ring-membership collections on this chain: the two people collections, and the Coinage collections that reuse the same ring machinery (one recycler per coin denomination, one per paid-token period).",
   peopleRings:
-    "Number of (collection, ring index) entries currently in the People chain's live Root map. Completed rings may rotate out of this map over time.",
+    "Rings with a root (Members.Root entries), split into people rings and Coinage rings. Old Coinage recycler rings are cleaned up over time.",
   activeMembers: "Members currently included in rings for this collection.",
   currentRingIdx: "The ring index currently being filled with new members for this collection.",
   onboardingSize:
@@ -40,14 +42,14 @@ export const TIPS = {
   currentBatch:
     "The batch currently being distributed: sequence, the block it was sealed at, how many subscribers still need it, and how long ago it was sealed. 'none active' means the notifier is idle. A batch that stays here for many minutes is the prime suspect for propagation lag.",
   notifierSubscribers:
-    "Parachains subscribed to receive ring-root updates (para id + the batch sequence they were initialized at).",
+    "Parachains subscribed to receive ring-root updates (Asset Hub is parachain 1000), and the batch sequence their subscription was initialised at.",
   gotCurrentBatch:
     "Subscriber para ids that have already received the current batch this distribution cycle.",
 
   // Members-subscriber (Asset Hub)
   subscription:
     "Whether this chain is subscribed to the notifier, and the batch sequence it was initialized at.",
-  ringCollections: "Number of collections this subscriber tracks.",
+  ringCollections: "Collections Asset Hub subscribes to. Only the people collections are propagated; Coinage rings stay on People.",
   ringsStored:
     "Number of (collection, ring index) ring roots stored by the subscriber. It keeps a sliding window of the most recent roots per ring.",
   subscriberProcessing:

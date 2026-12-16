@@ -250,7 +250,7 @@ export function buildTrends(rows: readonly SnapshotRow[]): TrendsModel {
         lead: true,
         title: "People joined",
         caption: "Everyone registered as a lite or full person on the People chain, over time.",
-        source: "PeopleLite.LitePeople + People.CounterForKeys",
+        source: "PeopleLite.CounterForLitePeople + People.CounterForKeys",
         kind: "line",
         format: "int",
         series: [
@@ -276,7 +276,7 @@ export function buildTrends(rows: readonly SnapshotRow[]): TrendsModel {
     "people",
     "New people per day",
     "How many more people were registered at the end of each UTC day than the day before.",
-    "Δ (PeopleLite.LitePeople + People.CounterForKeys) per UTC day",
+    "Δ (PeopleLite.CounterForLitePeople + People.CounterForKeys) per UTC day",
     pplTotal,
     "New people",
     "No change in people counts in this range.",
@@ -612,4 +612,59 @@ export function growthSummary(rows: readonly SnapshotRow[]): GrowthSummary | nul
   const step = Math.max(1, Math.ceil(series.length / 120));
   const points = series.filter((_, i) => i % step === 0 || i === series.length - 1);
   return { points, latest, latestTs, delta24h: d(DAY), delta7d: d(7 * DAY), firstTs: series[0][0] };
+}
+
+// ---------------------------------------------------------------- Overview recent activity
+
+/** What happened over the last day / week, from the hourly snapshots (no chain reads). */
+export interface RecentActivity {
+  latestTs: number;
+  /** Rows (snapshots) in the last 24 h. */
+  rows24h: number;
+  newPeople24h: number | null;
+  newPeople7d: number | null;
+  /** Ring rebuilds (Σ revisions added, people collections) in the last 24 h / 7 d. */
+  rebuilds24h: number | null;
+  rebuilds7d: number | null;
+  /** Notifier batches sealed in the last 24 h. */
+  batches24h: number | null;
+  /** Snapshots in the last 24 h where Asset Hub was behind, and the worst lag seen. */
+  laggingRows24h: number;
+  maxLagSeq24h: number | null;
+  maxLagRevs24h: number | null;
+}
+
+export function recentActivity(rows: readonly SnapshotRow[]): RecentActivity | null {
+  if (rows.length < 2) return null;
+  const last = rows[rows.length - 1];
+  const at = (span: number): SnapshotRow | null => {
+    if (rows[0].ts > last.ts - span - 3_600_000) return null; // the store does not reach back that far
+    let best: SnapshotRow | null = null;
+    for (const r of rows) {
+      if (r.ts <= last.ts - span) best = r;
+      else break;
+    }
+    return best;
+  };
+  const diff = (span: number, pick: Pick): number | null => {
+    const from = at(span);
+    const a = from ? pick(from) : undefined;
+    const b = pick(last);
+    return typeof a === "number" && typeof b === "number" ? b - a : null;
+  };
+  const rev = (r: SnapshotRow) => sumCols(r, (c) => c.rev);
+  const recent = rows.filter((r) => r.ts > last.ts - DAY);
+  const lags = recent.filter((r) => r.lag);
+  return {
+    latestTs: last.ts,
+    rows24h: recent.length,
+    newPeople24h: diff(DAY, pplTotal),
+    newPeople7d: diff(7 * DAY, pplTotal),
+    rebuilds24h: diff(DAY, rev),
+    rebuilds7d: diff(7 * DAY, rev),
+    batches24h: diff(DAY, (r) => r.notif?.seq),
+    laggingRows24h: lags.filter((r) => (r.lag?.seq ?? 0) > 0 || (r.lag?.revs ?? 0) > 0).length,
+    maxLagSeq24h: lags.length ? Math.max(...lags.map((r) => r.lag!.seq)) : null,
+    maxLagRevs24h: lags.length ? Math.max(...lags.map((r) => r.lag!.revs)) : null,
+  };
 }

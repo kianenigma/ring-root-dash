@@ -24,8 +24,8 @@
 import { AccountId, Binary, createClient, type PolkadotClient } from "polkadot-api";
 import { getWsProvider } from "polkadot-api/ws-provider";
 import { BULLETIN_GENESIS } from "./config";
+import { type Meter, metered } from "./chainio";
 
-type Provider = Parameters<typeof createClient>[0];
 type Hex = `0x${string}`;
 // The unsafe (metadata-driven) API: the Bulletin runtime has no committed descriptors,
 // so every read decodes with the chain's own metadata and absent entries reject.
@@ -54,44 +54,8 @@ export const PEEK_HEAD_BYTES = 256;
 const CONNECT_TIMEOUT_MS = 20_000;
 
 // ---------------------------------------------------------------- metering
-
-/** Traffic on the Bulletin socket since the connection opened. */
-export interface Meter {
-  /** JSON-RPC messages sent (requests, including subscription set-up). */
-  requests: number;
-  bytesOut: number;
-  /** Messages and bytes received (responses and subscription notifications). */
-  messagesIn: number;
-  bytesIn: number;
-}
-
-function metered(p: Provider, m: Meter): Provider {
-  return (onMessage) => {
-    const conn = p((msg) => {
-      m.messagesIn++;
-      m.bytesIn += msg.length;
-      onMessage(msg);
-    });
-    return {
-      send: (msg) => {
-        m.requests++;
-        m.bytesOut += msg.length;
-        conn.send(msg);
-      },
-      disconnect: () => conn.disconnect(),
-    };
-  };
-}
-
-/** Difference of two meter readings (what one action cost). */
-export function meterDelta(after: Meter, before: Meter): Meter {
-  return {
-    requests: after.requests - before.requests,
-    bytesOut: after.bytesOut - before.bytesOut,
-    messagesIn: after.messagesIn - before.messagesIn,
-    bytesIn: after.bytesIn - before.bytesIn,
-  };
-}
+// The meter lives in chainio.ts (People and Asset Hub are metered the same way).
+export { type Meter, meterDelta } from "./chainio";
 
 // ---------------------------------------------------------------- connection
 

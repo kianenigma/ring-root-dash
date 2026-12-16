@@ -150,6 +150,31 @@ function buildConfig(h: HistoryResult): ChartConfiguration<"line", { x: number; 
     },
   };
 
+  // An empty window still gets a real time axis (the scanned window) and says so,
+  // instead of a meaningless default range.
+  const empty = !h.registrations.some((r) => r.regTimeMs != null);
+  const xMin = h.people.fromTimeMs ?? undefined;
+  const xMax = h.people.headTimeMs ?? undefined;
+  const emptyNote: Plugin = {
+    id: "emptyNote",
+    afterDraw(chart) {
+      if (!empty) return;
+      const { left, right, top, bottom } = chart.chartArea;
+      const ctx = chart.ctx;
+      ctx.save();
+      ctx.fillStyle = t.muted;
+      ctx.font = `500 13px ${fontUi}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        h.inProgress ? "Scanning…" : "No registrations in the scanned window. Use “Load older” to look further back.",
+        (left + right) / 2,
+        (top + bottom) / 2,
+      );
+      ctx.restore();
+    },
+  };
+
   return {
     type: "line",
     data: {
@@ -169,6 +194,7 @@ function buildConfig(h: HistoryResult): ChartConfiguration<"line", { x: number; 
         x: {
           ...ax,
           type: "linear",
+          ...(empty && xMin !== undefined && xMax !== undefined && xMax > xMin ? { min: xMin, max: xMax } : {}),
           grid: { display: false },
           title: { display: true, text: "registration time (local)", color: t.muted },
           ticks: { ...ax.ticks, maxRotation: 0, autoSkip: true, maxTicksLimit: 8, callback: (v) => xLabel(Number(v)) },
@@ -197,7 +223,7 @@ function buildConfig(h: HistoryResult): ChartConfiguration<"line", { x: number; 
         },
       },
     },
-    plugins: [thresholdMarker, crosshair],
+    plugins: [thresholdMarker, emptyNote, crosshair],
   };
 }
 

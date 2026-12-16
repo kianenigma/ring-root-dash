@@ -5,7 +5,52 @@
 // landed without scanning every block — relying on `revision` being monotonic
 // non-decreasing per (identifier, ring_index) on both chains.
 
-import type { PolkadotClient } from "polkadot-api";
+import type { createClient, PolkadotClient } from "polkadot-api";
+
+type Provider = Parameters<typeof createClient>[0];
+
+// ---------- Metering ----------
+
+/** Traffic on one chain socket since the connection opened. */
+export interface Meter {
+  /** JSON-RPC messages sent (requests, including subscription set-up). */
+  requests: number;
+  bytesOut: number;
+  /** Messages and bytes received (responses and subscription notifications). */
+  messagesIn: number;
+  bytesIn: number;
+}
+
+export const newMeter = (): Meter => ({ requests: 0, bytesOut: 0, messagesIn: 0, bytesIn: 0 });
+
+/** Wrap a JSON-RPC provider so every message in and out is counted in `m`. */
+export function metered(p: Provider, m: Meter): Provider {
+  return (onMessage) => {
+    const conn = p((msg) => {
+      m.messagesIn++;
+      m.bytesIn += msg.length;
+      onMessage(msg);
+    });
+    return {
+      send: (msg) => {
+        m.requests++;
+        m.bytesOut += msg.length;
+        conn.send(msg);
+      },
+      disconnect: () => conn.disconnect(),
+    };
+  };
+}
+
+/** Difference of two meter readings (what one action cost). */
+export function meterDelta(after: Meter, before: Meter): Meter {
+  return {
+    requests: after.requests - before.requests,
+    bytesOut: after.bytesOut - before.bytesOut,
+    messagesIn: after.messagesIn - before.messagesIn,
+    bytesIn: after.bytesIn - before.bytesIn,
+  };
+}
 
 export interface FinalizedHead {
   hash: string;

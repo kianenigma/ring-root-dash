@@ -154,6 +154,14 @@ export function applyTheme(t: ThemePref): void {
  *  initial scan is fast; use the "Load older" buttons to extend further back). */
 export const HISTORY_WINDOW_MS = 60 * 60 * 1000;
 
+/** Block age above which a chain is flagged. Measured on 2026-12-16 (30 samples, 6 s
+ *  apart, per chain): the finalized block of Polkadot People and Asset Hub was 42–78 s
+ *  old (median 59 s), paseo-next 34–47 s (median 41 s) — a parachain block is final
+ *  only after its relay-chain inclusion is. So a minute is normal; three minutes is a
+ *  real stall, ten an outage. */
+export const AGE_WARN_MS = 3 * 60_000;
+export const AGE_BAD_MS = 10 * 60_000;
+
 /** Propagation lag (People build -> AH applied) above which a row is flagged slow. */
 export const SLOW_LAG_MS = 2 * 60 * 1000;
 

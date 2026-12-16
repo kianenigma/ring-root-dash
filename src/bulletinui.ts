@@ -6,7 +6,7 @@
 // ever shown as escaped text and a hex dump; nothing from a stored item is rendered as
 // HTML, SVG or an image.
 
-import { papiConsoleUrl } from "./config";
+import { AGE_BAD_MS, AGE_WARN_MS, papiConsoleUrl } from "./config";
 import {
   type AccountAuth,
   type BulletinChain,
@@ -125,7 +125,7 @@ function chainSection(v: BulletinView): string {
   const c = v.chain;
   const link = v.link.status === "ready" ? v.link.conn : null;
   const age = c?.timeMs ? Math.max(0, v.nowMs - c.timeMs) : null;
-  const ageStatus = age === null ? undefined : age > 5 * 60_000 ? "bad" : age > 60_000 ? "warn" : "ok";
+  const ageStatus = age === null ? undefined : age > AGE_BAD_MS ? "bad" : age > AGE_WARN_MS ? "warn" : "ok";
   const known = link?.known;
   const permPct = c?.permUsed !== null && c?.permUsed !== undefined && c.permMax ? (Number(c.permUsed) / Number(c.permMax)) * 100 : null;
   const permPctLabel = permPct && permPct > 0 && permPct < 0.01 ? "<0.01" : (permPct ?? 0).toFixed(2);
