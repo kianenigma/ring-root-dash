@@ -28,6 +28,9 @@ export { ROW_VERSION };
 
 export const DEFAULT_PEOPLE_WS = "wss://polkadot-people-rpc.polkadot.io";
 export const DEFAULT_AH_WS = "wss://polkadot-asset-hub-rpc.polkadot.io";
+/** Optional third chain. "none" (or an empty --bulletin-ws) disables it. */
+export const DEFAULT_BULLETIN_WS = "wss://bulletin-rpc.polkadot.io";
+const BULLETIN_GENESIS = "0x2761c95259d59e55ae3daf756c1413b46e45a5a2987299f8ef8e5d8e4776cbc4";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -137,7 +140,7 @@ const num = (v) => (typeof v === "bigint" ? Number(v) : v);
 // ---------------------------------------------------------------------------
 // connections
 
-export async function openChains({ peopleWs = DEFAULT_PEOPLE_WS, ahWs = DEFAULT_AH_WS } = {}) {
+export async function openChains({ peopleWs = DEFAULT_PEOPLE_WS, ahWs = DEFAULT_AH_WS, bulletinWs = DEFAULT_BULLETIN_WS } = {}) {
   const people = createClient(getWsProvider(peopleWs));
   const ah = createClient(getWsProvider(ahWs));
   const chains = {
@@ -160,7 +163,195 @@ export async function openChains({ peopleWs = DEFAULT_PEOPLE_WS, ahWs = DEFAULT_
     chains.close();
     throw e;
   }
+  // Bulletin is optional: a failure here is logged and the row is written without `bul`.
+  chains.bulletin = bulletinWs && bulletinWs !== "none" ? await openBulletin(bulletinWs) : null;
+  if (chains.bulletin) {
+    const closeBoth = chains.close;
+    const b = chains.bulletin;
+    chains.close = () => {
+      closeBoth();
+      b.client.destroy();
+    };
+  }
   return chains;
+}
+
+// ---------------------------------------------------------------------------
+// Bulletin (optional)
+//
+// Bounded reads only: the cost of a run must not grow with what the Bulletin chain
+// stores. No Transactions/Authorizations getEntries or key paging. Each run reads
+// single values plus Transactions(block) point lookups for the last two complete
+// BUL_BUCKET-block buckets (≈ 1 h each), sequentially in small batches, with an item
+// cap per bucket. Totals over days are sums of these buckets across rows.
+
+/** Blocks per upload bucket; keep in sync with BUL_BUCKET_BLOCKS in src/snapshots.ts. */
+export const BUL_BUCKET = 600;
+/** Buckets read per row: the last complete one and the one before (overlap covers a late run). */
+const BUL_BUCKETS_PER_ROW = 2;
+/** Blocks per Transactions(block) batch: one state_queryStorageAt request each, sent
+ *  one after another (polite to the RPC). 1,200 blocks → 24 requests. */
+const BUL_BATCH = 50;
+/** Items decoded per bucket before the read stops and the bucket is marked partial. */
+const BUL_ITEM_CAP = 6000;
+const BUL_TIMEOUT_S = 90;
+
+function meteredProvider(p, m) {
+  return (onMessage) => {
+    const conn = p((msg) => {
+      m.messagesIn++;
+      m.bytesIn += msg.length;
+      onMessage(msg);
+    });
+    return {
+      send: (msg) => {
+        m.requests++;
+        m.bytesOut += msg.length;
+        conn.send(msg);
+      },
+      disconnect: () => conn.disconnect(),
+    };
+  };
+}
+
+function timeout(promise, secs, what) {
+  let t;
+  return Promise.race([
+    promise,
+    new Promise((_, rej) => {
+      t = setTimeout(() => rej(new Error(`${what} timed out after ${secs}s`)), secs * 1000);
+    }),
+  ]).finally(() => clearTimeout(t));
+}
+
+/** Open the Bulletin chain, or return null (with a log line) if it is unusable. */
+export async function openBulletin(ws) {
+  const meter = { requests: 0, bytesOut: 0, messagesIn: 0, bytesIn: 0 };
+  // The ws provider keeps re-dialling an endpoint that never connected even after
+  // destroy(); once dropped, hand it an inert socket so the retry loop parks.
+  let dropped = false;
+  const GatedSocket = function (u, p) {
+    return dropped ? new EventTarget() : new WebSocket(u, p);
+  };
+  const inner = meteredProvider(getWsProvider(ws, { websocketClass: GatedSocket, timeout: Infinity }), meter);
+  const client = createClient((onMessage) => {
+    const c = inner(onMessage);
+    return { send: (m) => c.send(m), disconnect: () => ((dropped = true), c.disconnect()) };
+  });
+  try {
+    const g = await timeout(client._request("chain_getBlockHash", [0]), 30, `Bulletin ${ws}`);
+    if (ws === DEFAULT_BULLETIN_WS && g !== BULLETIN_GENESIS) throw new Error(`${ws} is not Polkadot Bulletin (genesis ${g})`);
+    return { client, api: client.getUnsafeApi(), ws, meter };
+  } catch (e) {
+    client.destroy();
+    console.error(`bulletin: skipped (${e?.message ?? e}); rows are written without "bul"`);
+    return null;
+  }
+}
+
+/**
+ * The `bul` block at Bulletin block `at` ({ number, hash }), or undefined on any
+ * failure (logged): a Bulletin problem never fails the People/AH row.
+ */
+export async function readBulletin(chain, at) {
+  if (!chain) return undefined;
+  const before = { ...chain.meter };
+  try {
+    return await timeout(readBulletinAt(chain, at), BUL_TIMEOUT_S, "Bulletin read");
+  } catch (e) {
+    console.error(`bulletin: read at #${at.number} failed (${e?.message ?? e}); row written without "bul"`);
+    return undefined;
+  } finally {
+    const m = chain.meter;
+    if (process.env.SNAPSHOT_BUL_METER)
+      console.error(`bulletin: #${at.number} cost ${m.requests - before.requests} requests, ${m.bytesIn - before.bytesIn} bytes in`);
+  }
+}
+
+// TransactionInfo encodes to a fixed 86 bytes (see src/bulletin.ts › decodeTxInfos).
+const TX_INFO_LEN = 86;
+
+/** { items, bytes } of a raw SCALE Vec<TransactionInfo>; throws on any layout mismatch. */
+function sumTxInfos(hex) {
+  const b = Buffer.from(hex.slice(2), "hex");
+  const mode = b[0] & 3;
+  const [count, off] =
+    mode === 0 ? [b[0] >> 2, 1] : mode === 1 ? [b.readUInt16LE(0) >> 2, 2] : mode === 2 ? [b.readUInt32LE(0) >>> 2, 4] : [-1, 0];
+  if (count < 0 || b.length !== off + count * TX_INFO_LEN) throw new Error(`unexpected TransactionInfo layout (${b.length} bytes)`);
+  let bytes = 0;
+  for (let i = 0; i < count; i++) {
+    const o = off + i * TX_INFO_LEN;
+    if (b[o + 64] > 2) throw new Error(`unknown hashing variant ${b[o + 64]}`);
+    bytes += b.readUInt32LE(o + 73);
+  }
+  return { items: count, bytes };
+}
+
+/** Σ items/bytes of Transactions(block) over `blocks` at `hash`: one raw request,
+ *  falling back to metadata-driven decoding (one operation per key) if needed. */
+async function sumTxBatch(chain, blocks, hash) {
+  const TS = chain.api.query.TransactionStorage;
+  const keys = await Promise.all(blocks.map((b) => TS.Transactions.getKey(b)));
+  try {
+    const res = await chain.client._request("state_queryStorageAt", [keys, hash]);
+    let items = 0;
+    let bytes = 0;
+    for (const set of res ?? [])
+      for (const [, v] of set.changes) {
+        if (!v) continue;
+        const x = sumTxInfos(v);
+        items += x.items;
+        bytes += x.bytes;
+      }
+    return { items, bytes };
+  } catch (e) {
+    const vals = await read("Bulletin TransactionStorage.Transactions", () => TS.Transactions.getValues(blocks.map((b) => [b]), { at: hash }));
+    if (!present(vals)) return null;
+    let items = 0;
+    let bytes = 0;
+    for (const v of vals) for (const t of v ?? []) {
+      items++;
+      bytes += t.size;
+    }
+    return { items, bytes };
+  }
+}
+
+async function readBulletinAt(chain, { number, hash }) {
+  const q = chain.api.query;
+  const atH = { at: hash };
+  const r = (label, fn) => read(`Bulletin ${label}`, fn);
+  const [lru, perm] = await Promise.all([
+    r("System.LastRuntimeUpgrade", () => q.System.LastRuntimeUpgrade.getValue(atH)),
+    r("DataRenewal.PermanentStorageUsed", () => q.DataRenewal.PermanentStorageUsed.getValue(atH)),
+  ]);
+  const out = { n: number };
+  if (present(lru) && lru) out.spec = lru.spec_version;
+  if (present(perm) && perm !== undefined) out.perm = num(perm);
+  // Last complete bucket: the newest k with (k + 1)·BUL_BUCKET − 1 ≤ number.
+  const last = Math.floor((number + 1) / BUL_BUCKET) - 1;
+  const up = [];
+  for (let k = last - BUL_BUCKETS_PER_ROW + 1; k <= last; k++) {
+    if (k < 0) continue;
+    let items = 0;
+    let bytes = 0;
+    let partial = false;
+    for (let b = k * BUL_BUCKET; b < (k + 1) * BUL_BUCKET; b += BUL_BATCH) {
+      const blocks = [];
+      for (let x = b; x < Math.min(b + BUL_BATCH, (k + 1) * BUL_BUCKET); x++) blocks.push(x);
+      const sum = await sumTxBatch(chain, blocks, hash);
+      if (!sum) return out; // runtime without TransactionStorage at this block
+      items += sum.items;
+      bytes += sum.bytes;
+      if (items >= BUL_ITEM_CAP) {
+        partial = true;
+        break;
+      }
+    }
+    up.push(partial ? { k, i: items, b: bytes, p: 1 } : { k, i: items, b: bytes });
+  }
+  if (up.length) out.up = up;
+  return out;
 }
 
 /** Finalized head of a chain as { number, hash }. */
@@ -417,8 +608,12 @@ async function readAh(chain, hash) {
  * Read one snapshot row (schema v2) with People at `peopleHash` and AH at `ahHash`.
  * `src` is "c" (cron/live) or "b" (backfill).
  */
-export async function collectRow(chains, { people: pBlock, ah: aBlock }, src = "c") {
-  const [p, a] = await Promise.all([readPeople(chains.people, pBlock.hash), readAh(chains.ah, aBlock.hash)]);
+export async function collectRow(chains, { people: pBlock, ah: aBlock, bulletin: bBlock }, src = "c") {
+  const [p, a, bul] = await Promise.all([
+    readPeople(chains.people, pBlock.hash),
+    readAh(chains.ah, aBlock.hash),
+    bBlock ? readBulletin(chains.bulletin, bBlock) : undefined,
+  ]);
 
   const row = {
     v: ROW_VERSION,
@@ -445,13 +640,18 @@ export async function collectRow(chains, { people: pBlock, ah: aBlock }, src = "
   }
   if (p.out.coin) row.coin = p.out.coin;
   if (a.out.ext) row.ah = a.out.ext;
+  if (bul) row.bul = bul;
   return JSON.parse(JSON.stringify(row)); // drop undefined fields
 }
 
 /** Live snapshot: both chains at their finalized heads. */
 export async function collectLatest(chains) {
-  const [people, ah] = await Promise.all([finalizedOf(chains.people), finalizedOf(chains.ah)]);
-  return collectRow(chains, { people, ah }, "c");
+  const [people, ah, bulletin] = await Promise.all([
+    finalizedOf(chains.people),
+    finalizedOf(chains.ah),
+    chains.bulletin ? finalizedOf(chains.bulletin).catch((e) => console.error(`bulletin: no finalized head (${e.message})`)) : undefined,
+  ]);
+  return collectRow(chains, { people, ah, bulletin: bulletin ?? undefined }, "c");
 }
 
 // ---------------------------------------------------------------------------

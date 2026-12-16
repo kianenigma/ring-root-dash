@@ -9,6 +9,9 @@ export interface Endpoints {
   people: string;
   /** Asset Hub chain RPC (members-subscriber). */
   assetHub: string;
+  /** Bulletin chain RPC (TransactionStorage). Optional and independent: an empty or
+   *  unreachable endpoint only disables the Bulletin page and its Overview tiles. */
+  bulletin?: string;
 }
 
 export interface Preset extends Endpoints {
@@ -24,6 +27,7 @@ export const PRESETS: Preset[] = [
     name: "polkadot",
     people: "wss://polkadot-people-rpc.polkadot.io",
     assetHub: "wss://polkadot-asset-hub-rpc.polkadot.io",
+    bulletin: "wss://bulletin-rpc.polkadot.io",
   },
   {
     // Fork-test network of Polkadot, dashboard at https://polkadot-test.substrate.dev/.
@@ -32,13 +36,27 @@ export const PRESETS: Preset[] = [
     name: "polkadot-test",
     people: "wss://polkadot-test.substrate.dev/people",
     assetHub: "wss://polkadot-test.substrate.dev/asset-hub",
+    bulletin: "wss://polkadot-test.substrate.dev/bulletin",
   },
   {
     name: "paseo-next",
     people: "wss://paseo-people-next-system-rpc.polkadot.io",
     assetHub: "wss://paseo-asset-hub-next-rpc.polkadot.io",
+    bulletin: "wss://paseo-bulletin-next-rpc.polkadot.io",
   },
 ];
+
+/** Genesis hashes of the Bulletin chains we know (checked on connect). The
+ *  polkadot-test fork serves the Polkadot Bulletin genesis. */
+export const BULLETIN_GENESIS: Record<string, { name: string; network: "polkadot" | "paseo-next" }> = {
+  "0x2761c95259d59e55ae3daf756c1413b46e45a5a2987299f8ef8e5d8e4776cbc4": { name: "Polkadot Bulletin", network: "polkadot" },
+  "0x8cfe6717dc4becfda2e13c488a1e2061ff2dfee96e7d031157f72d36716c0a22": { name: "Paseo Bulletin Next", network: "paseo-next" },
+};
+
+/** The preset whose People + Asset Hub endpoints match, if any. */
+export function presetFor(e: Endpoints): Preset | undefined {
+  return PRESETS.find((p) => p.people === e.people && p.assetHub === e.assetHub);
+}
 
 /** The (retired) summit network. No longer offered as a preset, but kept so the
  *  summit-only Stats page still unlocks when these endpoints are entered by hand. */
@@ -83,13 +101,16 @@ export function loadEndpoints(): Endpoints {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<Endpoints>;
       if (parsed.people && parsed.assetHub) {
-        return { people: parsed.people, assetHub: parsed.assetHub };
+        const e: Endpoints = { people: parsed.people, assetHub: parsed.assetHub };
+        // Saved before the Bulletin endpoint existed: take the matching preset's.
+        e.bulletin = typeof parsed.bulletin === "string" ? parsed.bulletin : (presetFor(e)?.bulletin ?? "");
+        return e;
       }
     }
   } catch {
     // ignore malformed storage; fall back to default preset
   }
-  return { people: PRESETS[0].people, assetHub: PRESETS[0].assetHub };
+  return { people: PRESETS[0].people, assetHub: PRESETS[0].assetHub, bulletin: PRESETS[0].bulletin };
 }
 
 export function saveEndpoints(e: Endpoints): void {

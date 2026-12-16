@@ -45,6 +45,8 @@ env:
   # Optional overrides (repository variables); default to the public parity RPCs.
   SNAPSHOT_PEOPLE_WS: ${{ vars.SNAPSHOT_PEOPLE_WS }}
   SNAPSHOT_AH_WS: ${{ vars.SNAPSHOT_AH_WS }}
+  # Optional; "none" disables it. A Bulletin failure never fails the run.
+  SNAPSHOT_BULLETIN_WS: ${{ vars.SNAPSHOT_BULLETIN_WS }}
   # Rolling retention (days of rows kept) and the hard size cap (bytes) above which the
   # run fails instead of pushing. Set repository variables of the same names to change.
   SNAPSHOT_RETENTION_DAYS: ${{ vars.SNAPSHOT_RETENTION_DAYS || 30 }}

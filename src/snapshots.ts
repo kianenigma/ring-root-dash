@@ -78,6 +78,53 @@ export interface SnapshotRow {
   };
   /** Asset Hub: Pgas.ClaimedGasAliases entries. */
   ah?: { pgas?: number };
+  /** Bulletin chain (optional: absent on older rows and when the Bulletin read failed).
+   *  Read with bounded point lookups only (see BACKEND.md). */
+  bul?: SnapshotBulletin;
+}
+
+/** Blocks per Bulletin upload bucket (≈ 1 hour at ~6 s blocks). Bucket k covers
+ *  Bulletin blocks [k·BUL_BUCKET_BLOCKS, (k+1)·BUL_BUCKET_BLOCKS − 1]. Keep in sync with
+ *  BUL_BUCKET in scripts/snapshot-collect.mjs. */
+export const BUL_BUCKET_BLOCKS = 600;
+
+export interface SnapshotBulletinBucket {
+  /** Bucket index (see BUL_BUCKET_BLOCKS). */
+  k: number;
+  /** Items and bytes stored in the bucket's blocks (Σ Transactions(block)). */
+  i: number;
+  b: number;
+  /** 1 when the item cap stopped the read: i/b are a lower bound. */
+  p?: number;
+}
+
+export interface SnapshotBulletin {
+  /** Bulletin block read, and its runtime spec version. */
+  n: number;
+  spec?: number;
+  /** DataRenewal.PermanentStorageUsed (bytes). */
+  perm?: number;
+  /** The last complete upload buckets before `n` (normally two; overlapping rows
+   *  repeat a bucket, which readers de-duplicate by `k`). */
+  up?: SnapshotBulletinBucket[];
+}
+
+/** A well-formed `bul` block, or undefined (a malformed one is dropped, never the row). */
+function normalizeBul(x: unknown): SnapshotBulletin | undefined {
+  const o = obj(x);
+  if (!o || !isNum(o.n) || o.n <= 0) return undefined;
+  const up = Array.isArray(o.up)
+    ? (o.up as unknown[])
+        .map(obj)
+        .filter((u): u is Obj => !!u && isNum(u.k) && isNum(u.i) && isNum(u.b))
+        .map((u) => ({ k: u.k as number, i: u.i as number, b: u.b as number, ...(u.p ? { p: 1 } : {}) }))
+    : undefined;
+  return {
+    n: o.n,
+    ...(isNum(o.spec) ? { spec: o.spec } : {}),
+    ...(isNum(o.perm) ? { perm: o.perm } : {}),
+    ...(up ? { up } : {}),
+  };
 }
 
 // ---------------------------------------------------------------- index types
@@ -200,12 +247,16 @@ export function normalizeRow(raw: unknown): SnapshotRow | null {
   const p = obj(r.p);
   const a = obj(r.a);
   if (!isNum(r.ts) || !p || !a || !isNum(p.n) || !isNum(a.n)) return null;
-  return {
+  const bul = normalizeBul(r.bul);
+  const row: SnapshotRow = {
     ...(r as unknown as SnapshotRow),
     v: SNAPSHOT_SCHEMA_VERSION,
     src: r.src === "b" ? "b" : "c",
     col: (obj(r.col) as SnapshotRow["col"] | undefined) ?? {},
   };
+  if (bul) row.bul = bul;
+  else delete row.bul;
+  return row;
 }
 
 function parseNdjson(text: string): { rows: SnapshotRow[]; dropped: number } {

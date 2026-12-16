@@ -35,7 +35,22 @@ export interface TrendsView {
 
 const n = (x: number) => x.toLocaleString("en-US");
 
+/** Decimal (SI) bytes: 950 B, 12.3 kB, 63.4 MB, 22.4 GB. */
+export function fmtSiBytes(b: number): string {
+  const a = Math.abs(b);
+  if (a < 1000) return `${Math.round(b)} B`;
+  const units = ["kB", "MB", "GB", "TB"];
+  let v = b / 1000;
+  let i = 0;
+  while (Math.abs(v) >= 1000 && i < units.length - 1) {
+    v /= 1000;
+    i++;
+  }
+  return `${v.toLocaleString("en-US", { maximumFractionDigits: Math.abs(v) < 10 ? 2 : 1 })} ${units[i]}`;
+}
+
 function fmtValue(c: TrendChart, y: number): string {
+  if (c.format === "bytes") return fmtSiBytes(y);
   if (c.format === "units") return `${y.toLocaleString("en-US", { maximumFractionDigits: 2 })}${c.unit ? ` ${c.unit}` : ""}`;
   return y.toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
@@ -285,7 +300,7 @@ function config(c: TrendChart, full: boolean): ChartConfiguration {
         interaction: { mode: "index", intersect: false },
         scales: {
           x: { ...ax, grid: { display: false }, ticks: { ...ax.ticks, maxRotation: 0, autoSkip: true, maxTicksLimit: full ? 16 : 8 } },
-          y: { ...ax, beginAtZero: true, ticks: { ...ax.ticks, maxTicksLimit: 5, callback: (v) => fmtCompact(Number(v)) } },
+          y: { ...ax, beginAtZero: true, ticks: { ...ax.ticks, maxTicksLimit: 5, callback: (v) => (c.format === "bytes" ? fmtSiBytes(Number(v)) : fmtCompact(Number(v))) } },
         },
         plugins: { legend: { display: false }, tooltip, zoom },
       },
@@ -342,7 +357,7 @@ function config(c: TrendChart, full: boolean): ChartConfiguration {
         y: {
           ...ax,
           beginAtZero: true,
-          ticks: { ...ax.ticks, maxTicksLimit: c.lead || full ? 6 : 4, precision: c.format === "int" ? 0 : undefined, callback: (v) => fmtCompact(Number(v)) },
+          ticks: { ...ax.ticks, maxTicksLimit: c.lead || full ? 6 : 4, precision: c.format === "int" ? 0 : undefined, callback: (v) => (c.format === "bytes" ? fmtSiBytes(Number(v)) : fmtCompact(Number(v))) },
         },
       },
       plugins: {
@@ -350,7 +365,7 @@ function config(c: TrendChart, full: boolean): ChartConfiguration {
         tooltip,
         zoom,
         vizCrosshair: { color: t.axis },
-        vizEndLabels: { enabled: true, color: t.text, format: (y: number) => fmtCompact(c.format === "units" ? Math.round(y) : y) },
+        vizEndLabels: { enabled: true, color: t.text, format: (y: number) => (c.format === "bytes" ? fmtSiBytes(y) : fmtCompact(c.format === "units" ? Math.round(y) : y)) },
       },
     },
     plugins: [crosshair, endLabels],
