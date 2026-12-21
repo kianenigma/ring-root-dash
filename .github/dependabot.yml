@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Keep the SHA-pinned actions in .github/workflows up to date.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7 # let fresh releases settle before upgrading
+    groups:
+      actions:
+        patterns: ["*"]
